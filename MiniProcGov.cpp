@@ -8,6 +8,7 @@
 #include <fstream>
 #include <algorithm>
 #include <cwctype>
+#include <filesystem>
 
 #ifdef _MSC_VER
 #pragma comment(linker, "/SUBSYSTEM:WINDOWS")
@@ -72,14 +73,11 @@ std::wstring Trim(const std::wstring& s) {
     return s.substr(start, end - start + 1);
 }
 
-std::wstring GetRulesPath() {
+std::filesystem::path GetRulesPath() {
     wchar_t path[MAX_PATH]{};
     DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return L"rules.txt";
-    std::wstring full(path);
-    size_t slash = full.find_last_of(L"\\/");
-    if (slash == std::wstring::npos) return L"rules.txt";
-    return full.substr(0, slash + 1) + L"rules.txt";
+    if (len == 0 || len >= MAX_PATH) return std::filesystem::path(L"rules.txt");
+    return std::filesystem::path(path).parent_path() / L"rules.txt";
 }
 
 const wchar_t* PrioToText(DWORD p) {
@@ -131,7 +129,7 @@ void LoadRules() {
 void RefreshRulesUI() {
     SendMessageW(hListRules, LB_RESETCONTENT, 0, 0);
     for (const auto& kv : g_rules) {
-        std::wstring item = kv.first + L"  ->  " + PrioToText(kv.value);
+        std::wstring item = kv.first + L"  ->  " + PrioToText(kv.second);
         SendMessageW(hListRules, LB_ADDSTRING, 0, (LPARAM)item.c_str());
     }
 }
