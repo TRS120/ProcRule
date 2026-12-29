@@ -15,7 +15,7 @@ jobs:
       - name: Build MiniProcGov.exe
         shell: pwsh
         run: |
-          g++ -Os -s -static -mwindows -municode MiniProcGov.cpp -lshell32 -o MiniProcGov.exe
+          g++ -Os -s -static -mwindows -municode MiniProcGov.cpp -lshell32 -lcomdlg32 -o MiniProcGov.exe
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v6
