@@ -19,6 +19,13 @@
 #pragma comment(linker, "/SUBSYSTEM:WINDOWS")
 #endif
 
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1
+#define DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 19
+#endif
+
 enum {
     ID_EDIT_SEARCH = 100,
     ID_LIST_PROC,
@@ -105,17 +112,169 @@ struct ModifyRuleDlgState {
     bool accepted = false;
 };
 
+struct ThemePalette {
+    bool dark = false;
+    COLORREF bg = RGB(240, 240, 240);
+    COLORREF surface = RGB(255, 255, 255);
+    COLORREF btnBg = RGB(225, 225, 225);
+    COLORREF border = RGB(160, 160, 160);
+    COLORREF text = RGB(20, 20, 20);
+    COLORREF muted = RGB(90, 90, 90);
+    HBRUSH hBgBrush = nullptr;
+    HBRUSH hSurfaceBrush = nullptr;
+    HBRUSH hBtnBrush = nullptr;
+};
+
 HWND hEditSearch, hListProc, hComboPrio, hChkEco, hChkStartup, hBtnAffinity, hChkAutoTree;
 HWND hListRules, hEditManualExe, hStatus;
 NOTIFYICONDATAW g_nid{};
 bool g_trayAdded = false;
 bool g_forceExit = false;
 
+ThemePalette g_theme{};
 DWORD_PTR g_selectedAffinity = 0;
 std::vector<std::wstring> g_allExes;
 std::vector<std::wstring> g_filteredExes;
 std::vector<std::wstring> g_ruleKeys;
 std::map<std::wstring, RuleEntry> g_rules;
+
+bool QuerySystemDarkMode() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    DWORD val = 1;
+    DWORD size = sizeof(val);
+    DWORD type = 0;
+    LONG res = RegQueryValueExW(hKey, L"AppsUseLightTheme", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &size);
+    RegCloseKey(hKey);
+
+    if (res == ERROR_SUCCESS && type == REG_DWORD) {
+        return val == 0;
+    }
+    return false;
+}
+
+void RebuildThemeBrushes(bool dark) {
+    if (g_theme.hBgBrush) { DeleteObject(g_theme.hBgBrush); g_theme.hBgBrush = nullptr; }
+    if (g_theme.hSurfaceBrush) { DeleteObject(g_theme.hSurfaceBrush); g_theme.hSurfaceBrush = nullptr; }
+    if (g_theme.hBtnBrush) { DeleteObject(g_theme.hBtnBrush); g_theme.hBtnBrush = nullptr; }
+
+    g_theme.dark = dark;
+    if (dark) {
+        g_theme.bg = RGB(30, 32, 36);
+        g_theme.surface = RGB(42, 45, 51);
+        g_theme.btnBg = RGB(56, 60, 68);
+        g_theme.border = RGB(82, 88, 98);
+        g_theme.text = RGB(232, 235, 240);
+        g_theme.muted = RGB(165, 172, 182);
+    } else {
+        g_theme.bg = RGB(240, 240, 240);
+        g_theme.surface = RGB(255, 255, 255);
+        g_theme.btnBg = RGB(228, 228, 228);
+        g_theme.border = RGB(160, 160, 160);
+        g_theme.text = RGB(20, 20, 20);
+        g_theme.muted = RGB(85, 85, 85);
+    }
+
+    g_theme.hBgBrush = CreateSolidBrush(g_theme.bg);
+    g_theme.hSurfaceBrush = CreateSolidBrush(g_theme.surface);
+    g_theme.hBtnBrush = CreateSolidBrush(g_theme.btnBg);
+}
+
+void ApplyTitleBarTheme(HWND hwnd, bool dark) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    HMODULE hDwm = GetModuleHandleW(L"dwmapi.dll");
+    if (!hDwm) hDwm = LoadLibraryW(L"dwmapi.dll");
+    if (!hDwm) return;
+
+    using FnDwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    auto fn = reinterpret_cast<FnDwmSetWindowAttribute>(GetProcAddress(hDwm, "DwmSetWindowAttribute"));
+    if (!fn) return;
+
+    BOOL useDark = dark ? TRUE : FALSE;
+    if (FAILED(fn(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark)))) {
+        fn(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, &useDark, sizeof(useDark));
+    }
+}
+
+void RefreshWindowTheme(HWND hwnd) {
+    bool dark = QuerySystemDarkMode();
+    RebuildThemeBrushes(dark);
+    ApplyTitleBarTheme(hwnd, dark);
+
+    EnumChildWindows(hwnd, [](HWND child, LPARAM) -> BOOL {
+        InvalidateRect(child, nullptr, TRUE);
+        return TRUE;
+    }, 0);
+    InvalidateRect(hwnd, nullptr, TRUE);
+    UpdateWindow(hwnd);
+}
+
+LRESULT HandleControlColor(UINT msg, HDC hdc, HWND hwndCtrl) {
+    if (!g_theme.dark) {
+        return DefWindowProcW(hwndCtrl, msg, reinterpret_cast<WPARAM>(hdc), 0);
+    }
+
+    SetBkMode(hdc, TRANSPARENT);
+    switch (msg) {
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+        SetTextColor(hdc, g_theme.text);
+        SetBkColor(hdc, g_theme.surface);
+        return reinterpret_cast<LRESULT>(g_theme.hSurfaceBrush);
+
+    case WM_CTLCOLORBTN:
+        SetTextColor(hdc, g_theme.text);
+        SetBkColor(hdc, g_theme.bg);
+        return reinterpret_cast<LRESULT>(g_theme.hBgBrush);
+
+    case WM_CTLCOLORSTATIC:
+        SetTextColor(hdc, (hwndCtrl == hStatus) ? g_theme.muted : g_theme.text);
+        SetBkColor(hdc, g_theme.bg);
+        return reinterpret_cast<LRESULT>(g_theme.hBgBrush);
+
+    default:
+        return 0;
+    }
+}
+
+void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
+    if (!dis) return;
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+
+    COLORREF fill = g_theme.dark
+        ? (pressed ? RGB(74, 80, 90) : g_theme.btnBg)
+        : (pressed ? RGB(204, 228, 247) : g_theme.btnBg);
+    HBRUSH brush = CreateSolidBrush(fill);
+    FillRect(hdc, &rc, brush);
+    DeleteObject(brush);
+
+    HPEN pen = CreatePen(PS_SOLID, 1, g_theme.border);
+    HPEN oldPen = (HPEN)SelectObject(hdc, pen);
+    HBRUSH oldBrush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(pen);
+
+    wchar_t text[256]{};
+    GetWindowTextW(dis->hwndItem, text, 256);
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, disabled ? g_theme.muted : g_theme.text);
+    RECT textRc = rc;
+    if (pressed) OffsetRect(&textRc, 1, 1);
+    DrawTextW(hdc, text, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
 
 std::wstring ToLower(std::wstring s) {
     std::transform(s.begin(), s.end(), s.begin(), [](wchar_t ch) {
@@ -590,6 +749,7 @@ LRESULT CALLBACK AffinityWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
         state = reinterpret_cast<AffinityDlgState*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)state);
+        ApplyTitleBarTheme(hwnd, g_theme.dark);
 
         HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
         const int cols = 4;
@@ -619,14 +779,35 @@ LRESULT CALLBACK AffinityWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int rows = (state->cpuCount + cols - 1) / cols;
         int btnY = startY + rows * cellH + 12;
 
-        HWND bAll = CreateWindowW(L"BUTTON", L"All Cores", WS_CHILD | WS_VISIBLE, 14, btnY, 96, 26, hwnd, (HMENU)ID_AFF_BTN_ALL, nullptr, nullptr);
-        HWND bOk  = CreateWindowW(L"BUTTON", L"OK",        WS_CHILD | WS_VISIBLE, 184, btnY, 84, 26, hwnd, (HMENU)ID_AFF_BTN_OK, nullptr, nullptr);
-        HWND bCan = CreateWindowW(L"BUTTON", L"Cancel",    WS_CHILD | WS_VISIBLE, 276, btnY, 84, 26, hwnd, (HMENU)ID_AFF_BTN_CANCEL, nullptr, nullptr);
+        DWORD btnStyle = WS_CHILD | WS_VISIBLE | (g_theme.dark ? BS_OWNERDRAW : 0);
+        HWND bAll = CreateWindowW(L"BUTTON", L"All Cores", btnStyle, 14, btnY, 96, 26, hwnd, (HMENU)ID_AFF_BTN_ALL, nullptr, nullptr);
+        HWND bOk  = CreateWindowW(L"BUTTON", L"OK",        btnStyle, 184, btnY, 84, 26, hwnd, (HMENU)ID_AFF_BTN_OK, nullptr, nullptr);
+        HWND bCan = CreateWindowW(L"BUTTON", L"Cancel",    btnStyle, 276, btnY, 84, 26, hwnd, (HMENU)ID_AFF_BTN_CANCEL, nullptr, nullptr);
         SendMessageW(bAll, WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(bOk,  WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(bCan, WM_SETFONT, (WPARAM)hFont, TRUE);
         break;
     }
+
+    case WM_ERASEBKGND:
+        if (g_theme.dark && g_theme.hBgBrush) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(reinterpret_cast<HDC>(wp), &rc, g_theme.hBgBrush);
+            return 1;
+        }
+        break;
+
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC: {
+        LRESULT lr = HandleControlColor(msg, reinterpret_cast<HDC>(wp), reinterpret_cast<HWND>(lp));
+        if (lr != 0) return lr;
+        break;
+    }
+
+    case WM_DRAWITEM:
+        DrawOwnerButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+        return TRUE;
 
     case WM_COMMAND:
         if (!state) break;
@@ -732,8 +913,10 @@ LRESULT CALLBACK ModifyRuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
         state = reinterpret_cast<ModifyRuleDlgState*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)state);
+        ApplyTitleBarTheme(hwnd, g_theme.dark);
 
         HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        DWORD btnStyle = g_theme.dark ? BS_OWNERDRAW : 0;
         auto Make = [&](LPCWSTR cls, LPCWSTR txt, DWORD style, int x, int y, int w, int h, int id) {
             HWND c = CreateWindowW(cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd, (HMENU)(INT_PTR)id, nullptr, nullptr);
             SendMessageW(c, WM_SETFONT, (WPARAM)hFont, TRUE);
@@ -751,12 +934,34 @@ LRESULT CALLBACK ModifyRuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(state->hChkEco, BM_SETCHECK, state->entry.efficiency ? BST_CHECKED : BST_UNCHECKED, 0);
 
         std::wstring affLabel = (state->entry.affinity == 0) ? L"Cores: All" : AffinityToText(state->entry.affinity);
-        state->hBtnAff = Make(L"BUTTON", affLabel.c_str(), 0, 174, 75, 150, 24, ID_MOD_BTN_AFF);
+        state->hBtnAff = Make(L"BUTTON", affLabel.c_str(), btnStyle, 174, 75, 150, 24, ID_MOD_BTN_AFF);
 
-        Make(L"BUTTON", L"Save & Apply", 0, 134, 118, 92, 26, ID_MOD_BTN_SAVE);
-        Make(L"BUTTON", L"Cancel",       0, 234, 118, 90, 26, ID_MOD_BTN_CANCEL);
+        Make(L"BUTTON", L"Save & Apply", btnStyle, 134, 118, 92, 26, ID_MOD_BTN_SAVE);
+        Make(L"BUTTON", L"Cancel",       btnStyle, 234, 118, 90, 26, ID_MOD_BTN_CANCEL);
         break;
     }
+
+    case WM_ERASEBKGND:
+        if (g_theme.dark && g_theme.hBgBrush) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(reinterpret_cast<HDC>(wp), &rc, g_theme.hBgBrush);
+            return 1;
+        }
+        break;
+
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC: {
+        LRESULT lr = HandleControlColor(msg, reinterpret_cast<HDC>(wp), reinterpret_cast<HWND>(lp));
+        if (lr != 0) return lr;
+        break;
+    }
+
+    case WM_DRAWITEM:
+        DrawOwnerButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+        return TRUE;
 
     case WM_COMMAND:
         if (!state) break;
@@ -967,7 +1172,11 @@ bool IsAutoTreeChecked() {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
+        RebuildThemeBrushes(QuerySystemDarkMode());
+        ApplyTitleBarTheme(hwnd, g_theme.dark);
+
         HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        DWORD btnStyle = g_theme.dark ? BS_OWNERDRAW : 0;
         auto Make = [&](LPCWSTR cls, LPCWSTR txt, DWORD style, int x, int y, int w, int h, int id) {
             HWND c = CreateWindowW(cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd, (HMENU)(INT_PTR)id, nullptr, nullptr);
             SendMessageW(c, WM_SETFONT, (WPARAM)hFont, TRUE);
@@ -985,11 +1194,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(hComboPrio, CB_SETCURSEL, 2, 0);
 
         hChkEco = Make(L"BUTTON", L"Efficiency Mode", BS_AUTOCHECKBOX, 190, 239, 130, 20, ID_CHK_ECO);
-        hBtnAffinity = Make(L"BUTTON", L"Cores: All", 0, 12, 266, 308, 23, ID_BTN_AFFINITY);
+        hBtnAffinity = Make(L"BUTTON", L"Cores: All", btnStyle, 12, 266, 308, 23, ID_BTN_AFFINITY);
 
-        Make(L"BUTTON", L"Set Tree", 0, 12, 295, 98, 26, ID_BTN_SET);
-        Make(L"BUTTON", L"Save Rule", 0, 117, 295, 98, 26, ID_BTN_ADD_RULE);
-        Make(L"BUTTON", L"Refresh", 0, 222, 295, 98, 26, ID_BTN_REFRESH);
+        Make(L"BUTTON", L"Set Tree", btnStyle, 12, 295, 98, 26, ID_BTN_SET);
+        Make(L"BUTTON", L"Save Rule", btnStyle, 117, 295, 98, 26, ID_BTN_ADD_RULE);
+        Make(L"BUTTON", L"Refresh", btnStyle, 222, 295, 98, 26, ID_BTN_REFRESH);
 
         Make(L"STATIC", L"Rules (.exe tree):", 0, 340, 12, 130, 18, 0);
         hChkAutoTree = Make(L"BUTTON", L"Watch Sub-Procs", BS_AUTOCHECKBOX, 535, 11, 125, 20, ID_CHK_AUTO_TREE);
@@ -999,18 +1208,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         Make(L"STATIC", L"EXE Name:", 0, 340, 215, 65, 18, 0);
         hEditManualExe = Make(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 408, 212, 152, 22, ID_EDIT_MANUAL_EXE);
-        Make(L"BUTTON", L"Add", 0, 568, 212, 92, 23, ID_BTN_ADD_MANUAL);
+        Make(L"BUTTON", L"Add", btnStyle, 568, 212, 92, 23, ID_BTN_ADD_MANUAL);
 
-        Make(L"BUTTON", L"Apply All", 0, 340, 244, 102, 26, ID_BTN_APPLY_ALL);
-        Make(L"BUTTON", L"Modify", 0, 449, 244, 102, 26, ID_BTN_MOD_RULE);
-        Make(L"BUTTON", L"Delete", 0, 558, 244, 102, 26, ID_BTN_DEL_RULE);
+        Make(L"BUTTON", L"Apply All", btnStyle, 340, 244, 102, 26, ID_BTN_APPLY_ALL);
+        Make(L"BUTTON", L"Modify", btnStyle, 449, 244, 102, 26, ID_BTN_MOD_RULE);
+        Make(L"BUTTON", L"Delete", btnStyle, 558, 244, 102, 26, ID_BTN_DEL_RULE);
 
-        Make(L"BUTTON", L"Export", 0, 340, 276, 102, 26, ID_BTN_EXPORT);
-        Make(L"BUTTON", L"Import", 0, 449, 276, 102, 26, ID_BTN_IMPORT);
+        Make(L"BUTTON", L"Export", btnStyle, 340, 276, 102, 26, ID_BTN_EXPORT);
+        Make(L"BUTTON", L"Import", btnStyle, 449, 276, 102, 26, ID_BTN_IMPORT);
         hChkStartup = Make(L"BUTTON", L"Task Startup", BS_AUTOCHECKBOX, 558, 279, 105, 20, ID_CHK_STARTUP);
         SendMessageW(hChkStartup, BM_SETCHECK, IsStartupTaskRegistered() ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        hStatus = Make(L"STATIC", L"Ready. Admin + lock + affinity + task startup.", 0, 12, 332, 648, 20, ID_STATUS);
+        hStatus = Make(L"STATIC", L"Ready. Auto system theme + rules active.", 0, 12, 332, 648, 20, ID_STATUS);
 
         LoadRules();
         RefreshRulesUI();
@@ -1023,6 +1232,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetTimer(hwnd, ID_TIMER_TREE, 1500, nullptr);
         break;
     }
+
+    case WM_ERASEBKGND:
+        if (g_theme.dark && g_theme.hBgBrush) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(reinterpret_cast<HDC>(wp), &rc, g_theme.hBgBrush);
+            return 1;
+        }
+        break;
+
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC: {
+        LRESULT lr = HandleControlColor(msg, reinterpret_cast<HDC>(wp), reinterpret_cast<HWND>(lp));
+        if (lr != 0) return lr;
+        break;
+    }
+
+    case WM_DRAWITEM:
+        DrawOwnerButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+        return TRUE;
+
+    case WM_DWMCOLORIZATIONCHANGE:
+        RefreshWindowTheme(hwnd);
+        break;
+
+    case WM_SETTINGCHANGE:
+        if (!lp || lstrcmpiW(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet") == 0) {
+            RefreshWindowTheme(hwnd);
+        }
+        break;
 
     case WM_CONTEXTMENU: {
         HWND target = (HWND)wp;
@@ -1227,6 +1468,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         KillTimer(hwnd, ID_TIMER_TREE);
         RemoveTrayIcon();
+        RebuildThemeBrushes(false);
         PostQuitMessage(0);
         break;
 
