@@ -1,15 +1,18 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
-#include <commctrl.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <string>
+#include <vector>
+#include <map>
+#include <fstream>
+#include <algorithm>
+#include <cwctype>
+#include <filesystem>
 
-#ifndef ECM_FIRST
-#define ECM_FIRST 0x1500
-#endif
-#ifndef EM_SETCUEBANNER
-#define EM_SETCUEBANNER (ECM_FIRST + 1)
+#ifdef _MSC_VER
+#pragma comment(linker, "/SUBSYSTEM:WINDOWS")
 #endif
 
 enum {
