@@ -319,17 +319,7 @@ bool IsStartupTaskRegistered() {
 
 bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
     DWORD code = 1;
-    if (enable) {
-        std::wstring exePath = GetExePath().wstring();
-        std::wstring cmd = L"schtasks.exe /Create /TN \"ProcRule\" /TR \"\\\"" + exePath +
-                           L"\\\" --tray\" /SC ONLOGON /RL HIGHEST /F";
-        if (!RunHiddenProcessCapture(cmd, code) || code != 0) {
-            errMsg = L"Failed to register Task Scheduler startup.";
-            return false;
-        }
-        errMsg = L"Task Scheduler startup enabled (Silent Tray, OnLogon, Highest).";
-        return true;
-    } else {
+    if (!enable) {
         if (!RunHiddenProcessCapture(L"schtasks.exe /Delete /TN \"ProcRule\" /F", code) || code != 0) {
             errMsg = L"Failed to remove Task Scheduler startup.";
             return false;
@@ -337,6 +327,49 @@ bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
         errMsg = L"Task Scheduler startup removed.";
         return true;
     }
+
+    std::wstring exePath = GetExePath().wstring();
+    std::filesystem::path xmlPath = std::filesystem::temp_directory_path() / L"ProcRuleTask.xml";
+
+    std::wofstream xml(xmlPath, std::ios::binary | std::ios::trunc);
+    if (!xml.is_open()) {
+        errMsg = L"Failed to create task XML.";
+        return false;
+    }
+    ImbueUtf8Safe(xml);
+
+    xml << L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n"
+        << L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
+        << L"  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n"
+        << L"  <Principals><Principal id=\"Author\"><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\n"
+        << L"  <Settings>\n"
+        << L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        << L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        << L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        << L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        << L"    <Enabled>true</Enabled>\n"
+        << L"  </Settings>\n"
+        << L"  <Actions Context=\"Author\">\n"
+        << L"    <Exec>\n"
+        << L"      <Command>" << exePath << L"</Command>\n"
+        << L"      <Arguments>--tray</Arguments>\n"
+        << L"    </Exec>\n"
+        << L"  </Actions>\n"
+        << L"</Task>\n";
+    xml.close();
+
+    std::wstring cmd = L"schtasks.exe /Create /TN \"ProcRule\" /XML \"" + xmlPath.wstring() + L"\" /F";
+    bool ok = RunHiddenProcessCapture(cmd, code) && (code == 0);
+
+    std::error_code ec;
+    std::filesystem::remove(xmlPath, ec);
+
+    if (!ok) {
+        errMsg = L"Failed to register Task Scheduler startup.";
+        return false;
+    }
+    errMsg = L"Task Scheduler startup enabled (no time limit, battery-safe).";
+    return true;
 }
 
 struct LockGuard {
