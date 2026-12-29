@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -15,16 +16,17 @@
 #endif
 
 enum {
-    ID_LIST_PROC = 101,
+    ID_EDIT_SEARCH = 100,
+    ID_LIST_PROC,
     ID_COMBO_PRIO,
+    ID_CHK_ECO,
     ID_BTN_SET,
     ID_BTN_REFRESH,
     ID_BTN_ADD_RULE,
     ID_BTN_DEL_RULE,
+    ID_BTN_APPLY_ALL,
     ID_LIST_RULES,
-    ID_CHK_AUTO,
     ID_STATUS,
-    ID_TIMER_AUTO = 1,
     WM_TRAYICON = WM_APP + 1,
     ID_TRAY_OPEN = 201,
     ID_TRAY_ENFORCE,
@@ -34,6 +36,7 @@ enum {
 struct ProcInfo {
     DWORD pid;
     std::wstring name;
+    std::wstring fullPath;
 };
 
 struct PrioItem {
@@ -51,13 +54,19 @@ static const PrioItem PRIO_LIST[] = {
 };
 static const int PRIO_COUNT = 6;
 
-HWND hListProc, hComboPrio, hListRules, hChkAuto, hStatus;
+struct RuleEntry {
+    DWORD priority = NORMAL_PRIORITY_CLASS;
+    bool efficiency = false;
+};
+
+HWND hEditSearch, hListProc, hComboPrio, hChkEco, hListRules, hStatus;
 NOTIFYICONDATAW g_nid{};
 bool g_trayAdded = false;
 bool g_forceExit = false;
 
-std::vector<ProcInfo> g_procs;
-std::map<std::wstring, DWORD> g_rules;
+std::vector<ProcInfo> g_allProcs;
+std::vector<ProcInfo> g_filteredProcs;
+std::map<std::wstring, RuleEntry> g_rules; // key: lowercase full exe path
 
 std::wstring ToLower(std::wstring s) {
     std::transform(s.begin(), s.end(), s.begin(), [](wchar_t ch) {
@@ -90,11 +99,58 @@ void SetStatus(const std::wstring& msg) {
     if (hStatus) SetWindowTextW(hStatus, msg.c_str());
 }
 
+std::wstring QueryFullExePath(DWORD pid) {
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return L"";
+
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD size = (DWORD)(sizeof(buf) / sizeof(buf[0]));
+    std::wstring result;
+    if (QueryFullProcessImageNameW(hProc, 0, buf, &size)) {
+        result.assign(buf, size);
+    }
+    CloseHandle(hProc);
+    return result;
+}
+
+bool SetEfficiencyMode(HANDLE hProc, bool enable) {
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    state.StateMask = enable ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+    return SetProcessInformation(hProc, ProcessPowerThrottling, &state, sizeof(state)) != FALSE;
+}
+
+bool ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency) {
+    HANDLE hProc = OpenProcess(
+        PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE,
+        pid
+    );
+    if (!hProc) return false;
+
+    bool ok = true;
+    DWORD cur = GetPriorityClass(hProc);
+    if (cur != prio) {
+        if (!SetPriorityClass(hProc, prio)) ok = false;
+    }
+
+    if (efficiency) {
+        if (!SetPriorityClass(hProc, IDLE_PRIORITY_CLASS)) ok = false;
+        if (!SetEfficiencyMode(hProc, true)) ok = false;
+    } else {
+        SetEfficiencyMode(hProc, false);
+    }
+
+    CloseHandle(hProc);
+    return ok;
+}
+
 void SaveRules() {
     std::wofstream f(GetRulesPath());
     if (!f.is_open()) return;
     for (const auto& kv : g_rules) {
-        f << kv.first << L"=" << kv.second << L"\n";
+        f << kv.first << L"=" << kv.second.priority << L"|" << (kv.second.efficiency ? 1 : 0) << L"\n";
     }
 }
 
@@ -107,19 +163,23 @@ void LoadRules() {
     while (std::getline(f, line)) {
         line = Trim(line);
         if (line.empty()) continue;
-        size_t eq = line.find(L'=');
+
+        size_t eq = line.rfind(L'=');
         if (eq == std::wstring::npos) continue;
 
-        std::wstring name = ToLower(Trim(line.substr(0, eq)));
-        std::wstring valStr = Trim(line.substr(eq + 1));
-        if (name.empty() || valStr.empty()) continue;
+        std::wstring pathKey = ToLower(Trim(line.substr(0, eq)));
+        std::wstring rest = Trim(line.substr(eq + 1));
+        if (pathKey.empty() || rest.empty()) continue;
+
+        size_t pipe = rest.find(L'|');
+        std::wstring prioStr = (pipe == std::wstring::npos) ? rest : rest.substr(0, pipe);
+        std::wstring ecoStr  = (pipe == std::wstring::npos) ? L"0"  : rest.substr(pipe + 1);
 
         try {
-            unsigned long raw = std::stoul(valStr);
-            DWORD val = static_cast<DWORD>(raw);
-            if (PrioToText(val)[0] != L'U' || val == NORMAL_PRIORITY_CLASS) {
-                g_rules[name] = val;
-            }
+            DWORD prio = static_cast<DWORD>(std::stoul(Trim(prioStr)));
+            bool eco = (Trim(ecoStr) == L"1");
+            RuleEntry entry{ prio, eco };
+            g_rules[pathKey] = entry;
         } catch (...) {
             continue;
         }
@@ -129,14 +189,34 @@ void LoadRules() {
 void RefreshRulesUI() {
     SendMessageW(hListRules, LB_RESETCONTENT, 0, 0);
     for (const auto& kv : g_rules) {
-        std::wstring item = kv.first + L"  ->  " + PrioToText(kv.second);
+        std::wstring item = kv.first + L"  ->  " + PrioToText(kv.second.priority);
+        if (kv.second.efficiency) item += L" [Efficiency Mode]";
         SendMessageW(hListRules, LB_ADDSTRING, 0, (LPARAM)item.c_str());
     }
 }
 
-void RefreshProcesses() {
-    g_procs.clear();
+void ApplySearchFilter() {
+    wchar_t qBuf[MAX_PATH]{};
+    GetWindowTextW(hEditSearch, qBuf, MAX_PATH);
+    std::wstring query = ToLower(Trim(qBuf));
+
+    g_filteredProcs.clear();
     SendMessageW(hListProc, LB_RESETCONTENT, 0, 0);
+
+    for (const auto& p : g_allProcs) {
+        std::wstring hayName = ToLower(p.name);
+        std::wstring hayPath = ToLower(p.fullPath);
+        if (query.empty() || hayName.find(query) != std::wstring::npos || hayPath.find(query) != std::wstring::npos) {
+            g_filteredProcs.push_back(p);
+            std::wstring display = p.fullPath.empty() ? p.name : p.fullPath;
+            display += L"  (PID: " + std::to_wstring(p.pid) + L")";
+            SendMessageW(hListProc, LB_ADDSTRING, 0, (LPARAM)display.c_str());
+        }
+    }
+}
+
+void RefreshProcesses() {
+    g_allProcs.clear();
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
@@ -146,49 +226,35 @@ void RefreshProcesses() {
     if (Process32FirstW(snap, &pe)) {
         do {
             if (pe.th32ProcessID == 0) continue;
-            g_procs.push_back({ pe.th32ProcessID, pe.szExeFile });
+            std::wstring full = QueryFullExePath(pe.th32ProcessID);
+            if (full.empty()) full = pe.szExeFile;
+            g_allProcs.push_back({ pe.th32ProcessID, pe.szExeFile, full });
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
 
-    std::sort(g_procs.begin(), g_procs.end(), [](const ProcInfo& a, const ProcInfo& b) {
-        return ToLower(a.name) < ToLower(b.name);
+    std::sort(g_allProcs.begin(), g_allProcs.end(), [](const ProcInfo& a, const ProcInfo& b) {
+        return ToLower(a.fullPath) < ToLower(b.fullPath);
     });
 
-    for (const auto& p : g_procs) {
-        std::wstring row = p.name + L"  (PID: " + std::to_wstring(p.pid) + L")";
-        SendMessageW(hListProc, LB_ADDSTRING, 0, (LPARAM)row.c_str());
-    }
+    ApplySearchFilter();
 }
 
-bool ApplyPriority(DWORD pid, DWORD prio) {
-    HANDLE hProc = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) return false;
-    DWORD cur = GetPriorityClass(hProc);
-    bool ok = true;
-    if (cur != prio) {
-        ok = SetPriorityClass(hProc, prio) != 0;
-    }
-    CloseHandle(hProc);
-    return ok;
-}
+int EnforceRulesOnce() {
+    if (g_rules.empty()) return 0;
+    RefreshProcesses();
 
-void EnforceRules() {
-    if (g_rules.empty()) return;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            auto it = g_rules.find(ToLower(pe.szExeFile));
-            if (it != g_rules.end()) {
-                ApplyPriority(pe.th32ProcessID, it->second);
+    int applied = 0;
+    for (const auto& p : g_allProcs) {
+        std::wstring key = ToLower(p.fullPath);
+        auto it = g_rules.find(key);
+        if (it != g_rules.end()) {
+            if (ApplyProcessPolicy(p.pid, it->second.priority, it->second.efficiency)) {
+                ++applied;
             }
-        } while (Process32NextW(snap, &pe));
+        }
     }
-    CloseHandle(snap);
+    return applied;
 }
 
 void AddTrayIcon(HWND hwnd) {
@@ -219,7 +285,7 @@ void RestoreFromTray(HWND hwnd) {
 void ShowTrayMenu(HWND hwnd) {
     HMENU hMenu = CreatePopupMenu();
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_OPEN, L"Open");
-    AppendMenuW(hMenu, MF_STRING, ID_TRAY_ENFORCE, L"Apply Rules Now");
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_ENFORCE, L"Force Apply Rules Now");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT, L"Exit");
 
@@ -233,8 +299,12 @@ void ShowTrayMenu(HWND hwnd) {
 
 int GetSelectedPriorityIndex() {
     int pIdx = (int)SendMessageW(hComboPrio, CB_GETCURSEL, 0, 0);
-    if (pIdx < 0 || pIdx >= PRIO_COUNT) return 2; // Normal
+    if (pIdx < 0 || pIdx >= PRIO_COUNT) return 2;
     return pIdx;
+}
+
+bool IsEfficiencyChecked() {
+    return SendMessageW(hChkEco, BM_GETCHECK, 0, 0) == BST_CHECKED;
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -247,32 +317,37 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return c;
         };
 
-        Make(L"STATIC", L"Running Processes:", 0, 10, 8, 200, 18, 0);
-        hListProc = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 10, 28, 300, 220, ID_LIST_PROC);
+        Make(L"STATIC", L"Search (.exe / path):", 0, 10, 8, 130, 18, 0);
+        hEditSearch = Make(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 140, 5, 250, 22, ID_EDIT_SEARCH);
 
-        Make(L"STATIC", L"Priority:", 0, 10, 258, 60, 18, 0);
-        hComboPrio = Make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 65, 254, 130, 160, ID_COMBO_PRIO);
+        hListProc = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 10, 34, 380, 220, ID_LIST_PROC);
+
+        Make(L"STATIC", L"Priority:", 0, 10, 264, 55, 18, 0);
+        hComboPrio = Make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 65, 260, 125, 160, ID_COMBO_PRIO);
         for (int i = 0; i < PRIO_COUNT; ++i)
             SendMessageW(hComboPrio, CB_ADDSTRING, 0, (LPARAM)PRIO_LIST[i].label);
         SendMessageW(hComboPrio, CB_SETCURSEL, 2, 0);
 
-        Make(L"BUTTON", L"Set Now", 0, 205, 253, 105, 24, ID_BTN_SET);
-        Make(L"BUTTON", L"Refresh List", 0, 10, 285, 145, 24, ID_BTN_REFRESH);
-        Make(L"BUTTON", L"Save Auto-Rule", 0, 165, 285, 145, 24, ID_BTN_ADD_RULE);
+        hChkEco = Make(L"BUTTON", L"Efficiency Mode", BS_AUTOCHECKBOX, 200, 262, 130, 22, ID_CHK_ECO);
+        Make(L"BUTTON", L"Force Set Now", 0, 10, 292, 120, 25, ID_BTN_SET);
+        Make(L"BUTTON", L"Save Rule & Apply", 0, 138, 292, 132, 25, ID_BTN_ADD_RULE);
+        Make(L"BUTTON", L"Refresh List", 0, 278, 292, 112, 25, ID_BTN_REFRESH);
 
-        Make(L"STATIC", L"Saved Rules (auto-applied):", 0, 325, 8, 200, 18, 0);
-        hListRules = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 325, 28, 235, 220, ID_LIST_RULES);
+        Make(L"STATIC", L"Saved Rules (full path):", 0, 405, 8, 220, 18, 0);
+        hListRules = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 405, 34, 310, 220, ID_LIST_RULES);
 
-        hChkAuto = Make(L"BUTTON", L"Auto-Apply (every 3s)", BS_AUTOCHECKBOX, 325, 255, 160, 22, ID_CHK_AUTO);
-        SendMessageW(hChkAuto, BM_SETCHECK, BST_CHECKED, 0);
-        Make(L"BUTTON", L"Delete Selected Rule", 0, 325, 285, 235, 24, ID_BTN_DEL_RULE);
+        Make(L"BUTTON", L"Force Apply All Rules", 0, 405, 262, 150, 25, ID_BTN_APPLY_ALL);
+        Make(L"BUTTON", L"Delete Rule", 0, 565, 262, 150, 25, ID_BTN_DEL_RULE);
 
-        hStatus = Make(L"STATIC", L"Ready. Minimize to run in tray.", 0, 10, 318, 550, 20, ID_STATUS);
+        hStatus = Make(L"STATIC", L"Ready. Full-path matching, no background 3s loop.", 0, 10, 326, 705, 20, ID_STATUS);
 
         LoadRules();
         RefreshRulesUI();
         RefreshProcesses();
-        SetTimer(hwnd, ID_TIMER_AUTO, 3000, nullptr);
+        if (!g_rules.empty()) {
+            int n = EnforceRulesOnce();
+            SetStatus(L"Loaded rules & applied to " + std::to_wstring(n) + L" process(es).");
+        }
         break;
     }
 
@@ -292,22 +367,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
 
-    case WM_TIMER:
-        if (wp == ID_TIMER_AUTO && SendMessageW(hChkAuto, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-            EnforceRules();
-        }
-        break;
-
     case WM_COMMAND:
+        if (LOWORD(wp) == ID_EDIT_SEARCH && HIWORD(wp) == EN_CHANGE) {
+            ApplySearchFilter();
+            break;
+        }
+
         switch (LOWORD(wp)) {
         case ID_TRAY_OPEN:
             RestoreFromTray(hwnd);
             break;
 
-        case ID_TRAY_ENFORCE:
-            EnforceRules();
-            SetStatus(L"Rules applied from tray.");
+        case ID_TRAY_ENFORCE: {
+            int n = EnforceRulesOnce();
+            SetStatus(L"Force applied rules to " + std::to_wstring(n) + L" process(es).");
             break;
+        }
 
         case ID_TRAY_EXIT:
             g_forceExit = true;
@@ -322,30 +397,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_BTN_SET: {
             int sel = (int)SendMessageW(hListProc, LB_GETCURSEL, 0, 0);
             int pIdx = GetSelectedPriorityIndex();
-            if (sel < 0 || sel >= (int)g_procs.size()) {
+            bool eco = IsEfficiencyChecked();
+            if (sel < 0 || sel >= (int)g_filteredProcs.size()) {
                 SetStatus(L"Select a process first.");
                 break;
             }
-            if (ApplyPriority(g_procs[sel].pid, PRIO_LIST[pIdx].value))
-                SetStatus(L"Set " + g_procs[sel].name + L" -> " + PRIO_LIST[pIdx].label);
-            else
+            const auto& proc = g_filteredProcs[sel];
+            if (ApplyProcessPolicy(proc.pid, PRIO_LIST[pIdx].value, eco)) {
+                std::wstring msg = L"Applied " + proc.fullPath + L" -> " + PRIO_LIST[pIdx].label;
+                if (eco) msg += L" + Efficiency";
+                SetStatus(msg);
+            } else {
                 SetStatus(L"Failed (try running as Administrator).");
+            }
             break;
         }
 
         case ID_BTN_ADD_RULE: {
             int sel = (int)SendMessageW(hListProc, LB_GETCURSEL, 0, 0);
             int pIdx = GetSelectedPriorityIndex();
-            if (sel < 0 || sel >= (int)g_procs.size()) {
+            bool eco = IsEfficiencyChecked();
+            if (sel < 0 || sel >= (int)g_filteredProcs.size()) {
                 SetStatus(L"Select a process to save as a rule.");
                 break;
             }
-            std::wstring key = ToLower(g_procs[sel].name);
-            g_rules[key] = PRIO_LIST[pIdx].value;
+            const auto& proc = g_filteredProcs[sel];
+            std::wstring key = ToLower(proc.fullPath);
+            g_rules[key] = RuleEntry{ PRIO_LIST[pIdx].value, eco };
             SaveRules();
             RefreshRulesUI();
-            ApplyPriority(g_procs[sel].pid, PRIO_LIST[pIdx].value);
-            SetStatus(L"Rule saved: " + key + L" -> " + PRIO_LIST[pIdx].label);
+            int n = EnforceRulesOnce();
+            SetStatus(L"Saved & forced on " + std::to_wstring(n) + L" matching process(es).");
+            break;
+        }
+
+        case ID_BTN_APPLY_ALL: {
+            int n = EnforceRulesOnce();
+            SetStatus(L"Force applied all rules to " + std::to_wstring(n) + L" process(es).");
             break;
         }
 
@@ -373,7 +461,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_DESTROY:
-        KillTimer(hwnd, ID_TIMER_AUTO);
         RemoveTrayIcon();
         PostQuitMessage(0);
         break;
@@ -396,7 +483,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     HWND hwnd = CreateWindowExW(
         0, L"MiniProcGov", L"Mini Process Governor",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 585, 380,
+        CW_USEDEFAULT, CW_USEDEFAULT, 740, 390,
         nullptr, nullptr, hInst, nullptr
     );
 
