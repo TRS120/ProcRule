@@ -24,11 +24,13 @@ enum {
     ID_LIST_PROC,
     ID_COMBO_PRIO,
     ID_CHK_ECO,
+    ID_CHK_STARTUP,
     ID_BTN_AFFINITY,
     ID_CHK_AUTO_TREE,
     ID_BTN_SET,
     ID_BTN_REFRESH,
     ID_BTN_ADD_RULE,
+    ID_BTN_MOD_RULE,
     ID_BTN_DEL_RULE,
     ID_BTN_APPLY_ALL,
     ID_BTN_EXPORT,
@@ -42,10 +44,21 @@ enum {
     ID_TRAY_OPEN = 201,
     ID_TRAY_ENFORCE,
     ID_TRAY_EXIT,
+    ID_CTX_PROC_SET = 301,
+    ID_CTX_PROC_SAVE,
+    ID_CTX_PROC_AFF,
+    ID_CTX_RULE_MOD = 321,
+    ID_CTX_RULE_APPLY,
+    ID_CTX_RULE_DEL,
     ID_AFF_CHK_BASE = 500,
     ID_AFF_BTN_ALL = 900,
     ID_AFF_BTN_OK,
-    ID_AFF_BTN_CANCEL
+    ID_AFF_BTN_CANCEL,
+    ID_MOD_COMBO_PRIO = 950,
+    ID_MOD_CHK_ECO,
+    ID_MOD_BTN_AFF,
+    ID_MOD_BTN_SAVE,
+    ID_MOD_BTN_CANCEL
 };
 
 struct PrioItem {
@@ -83,14 +96,25 @@ struct AffinityDlgState {
     bool accepted = false;
 };
 
-HWND hEditSearch, hListProc, hComboPrio, hChkEco, hBtnAffinity, hChkAutoTree, hListRules, hEditManualExe, hStatus;
+struct ModifyRuleDlgState {
+    std::wstring exeName;
+    RuleEntry entry;
+    HWND hCombo = nullptr;
+    HWND hChkEco = nullptr;
+    HWND hBtnAff = nullptr;
+    bool accepted = false;
+};
+
+HWND hEditSearch, hListProc, hComboPrio, hChkEco, hChkStartup, hBtnAffinity, hChkAutoTree;
+HWND hListRules, hEditManualExe, hStatus;
 NOTIFYICONDATAW g_nid{};
 bool g_trayAdded = false;
 bool g_forceExit = false;
 
-DWORD_PTR g_selectedAffinity = 0; // 0 = All cores / no override
+DWORD_PTR g_selectedAffinity = 0;
 std::vector<std::wstring> g_allExes;
 std::vector<std::wstring> g_filteredExes;
+std::vector<std::wstring> g_ruleKeys;
 std::map<std::wstring, RuleEntry> g_rules;
 
 std::wstring ToLower(std::wstring s) {
@@ -115,11 +139,15 @@ std::wstring NormalizeExeName(const std::wstring& input) {
     return Trim(fname);
 }
 
-std::filesystem::path GetExeDir() {
+std::filesystem::path GetExePath() {
     wchar_t path[MAX_PATH]{};
     DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return std::filesystem::current_path();
-    return std::filesystem::path(path).parent_path();
+    if (len == 0 || len >= MAX_PATH) return std::filesystem::current_path() / L"MiniProcGov.exe";
+    return std::filesystem::path(path);
+}
+
+std::filesystem::path GetExeDir() {
+    return GetExePath().parent_path();
 }
 
 std::filesystem::path GetRulesPath() {
@@ -202,6 +230,53 @@ bool IsCurrentProcessAdmin() {
     return isAdmin != FALSE;
 }
 
+bool RunHiddenProcess(const std::wstring& cmdLine, DWORD& exitCode) {
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi{};
+    std::wstring mutableCmd = cmdLine;
+    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 10000);
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool IsStartupTaskRegistered() {
+    DWORD code = 1;
+    if (!RunHiddenProcess(L"schtasks.exe /Query /TN \"MiniProcGov\"", code)) return false;
+    return code == 0;
+}
+
+bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
+    DWORD code = 1;
+    if (enable) {
+        std::wstring exePath = GetExePath().wstring();
+        std::wstring cmd = L"schtasks.exe /Create /TN \"MiniProcGov\" /TR \"\\\"" + exePath +
+                           L"\\\"\" /SC ONLOGON /RL HIGHEST /F";
+        if (!RunHiddenProcess(cmd, code) || code != 0) {
+            errMsg = L"Failed to register Task Scheduler startup.";
+            return false;
+        }
+        errMsg = L"Task Scheduler startup enabled (OnLogon, Highest).";
+        return true;
+    } else {
+        if (!RunHiddenProcess(L"schtasks.exe /Delete /TN \"MiniProcGov\" /F", code) || code != 0) {
+            errMsg = L"Failed to remove Task Scheduler startup.";
+            return false;
+        }
+        errMsg = L"Task Scheduler startup removed.";
+        return true;
+    }
+}
+
 struct LockGuard {
     std::filesystem::path path;
     bool acquired = false;
@@ -231,6 +306,12 @@ const wchar_t* PrioToText(DWORD p) {
     for (int i = 0; i < PRIO_COUNT; ++i)
         if (PRIO_LIST[i].value == p) return PRIO_LIST[i].label;
     return L"Unknown";
+}
+
+int PrioToIndex(DWORD p) {
+    for (int i = 0; i < PRIO_COUNT; ++i)
+        if (PRIO_LIST[i].value == p) return i;
+    return 2;
 }
 
 void SetStatus(const std::wstring& msg) {
@@ -355,8 +436,10 @@ void LoadRules() {
 }
 
 void RefreshRulesUI() {
+    g_ruleKeys.clear();
     SendMessageW(hListRules, LB_RESETCONTENT, 0, 0);
     for (const auto& kv : g_rules) {
+        g_ruleKeys.push_back(kv.first);
         std::wstring item = kv.first + L"  ->  " + PrioToText(kv.second.priority);
         if (kv.second.efficiency) item += L"  [Eco]";
         if (kv.second.affinity != 0) item += L"  [" + AffinityToText(kv.second.affinity) + L"]";
@@ -528,12 +611,7 @@ LRESULT CALLBACK AffinityWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool enabled = (state->systemMask & bit) != 0;
             EnableWindow(chk, enabled ? TRUE : FALSE);
 
-            bool checked = false;
-            if (state->mask == 0) {
-                checked = enabled;
-            } else {
-                checked = (state->mask & bit) != 0;
-            }
+            bool checked = (state->mask == 0) ? enabled : ((state->mask & bit) != 0);
             SendMessageW(chk, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
             state->checks.push_back(chk);
         }
@@ -647,6 +725,120 @@ bool PromptAffinityDialog(HWND owner, DWORD_PTR& inOutMask) {
     return false;
 }
 
+LRESULT CALLBACK ModifyRuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* state = reinterpret_cast<ModifyRuleDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        state = reinterpret_cast<ModifyRuleDlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)state);
+
+        HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        auto Make = [&](LPCWSTR cls, LPCWSTR txt, DWORD style, int x, int y, int w, int h, int id) {
+            HWND c = CreateWindowW(cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd, (HMENU)(INT_PTR)id, nullptr, nullptr);
+            SendMessageW(c, WM_SETFONT, (WPARAM)hFont, TRUE);
+            return c;
+        };
+
+        Make(L"STATIC", (L"Rule: " + state->exeName).c_str(), 0, 14, 14, 310, 20, 0);
+        Make(L"STATIC", L"Priority:", 0, 14, 46, 70, 18, 0);
+        state->hCombo = Make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 90, 43, 234, 160, ID_MOD_COMBO_PRIO);
+        for (int i = 0; i < PRIO_COUNT; ++i)
+            SendMessageW(state->hCombo, CB_ADDSTRING, 0, (LPARAM)PRIO_LIST[i].label);
+        SendMessageW(state->hCombo, CB_SETCURSEL, PrioToIndex(state->entry.priority), 0);
+
+        state->hChkEco = Make(L"BUTTON", L"Efficiency Mode", BS_AUTOCHECKBOX, 14, 76, 150, 22, ID_MOD_CHK_ECO);
+        SendMessageW(state->hChkEco, BM_SETCHECK, state->entry.efficiency ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        std::wstring affLabel = (state->entry.affinity == 0) ? L"Cores: All" : AffinityToText(state->entry.affinity);
+        state->hBtnAff = Make(L"BUTTON", affLabel.c_str(), 0, 174, 75, 150, 24, ID_MOD_BTN_AFF);
+
+        Make(L"BUTTON", L"Save & Apply", 0, 134, 118, 92, 26, ID_MOD_BTN_SAVE);
+        Make(L"BUTTON", L"Cancel",       0, 234, 118, 90, 26, ID_MOD_BTN_CANCEL);
+        break;
+    }
+
+    case WM_COMMAND:
+        if (!state) break;
+        switch (LOWORD(wp)) {
+        case ID_MOD_BTN_AFF:
+            if (PromptAffinityDialog(hwnd, state->entry.affinity)) {
+                std::wstring affLabel = (state->entry.affinity == 0) ? L"Cores: All" : AffinityToText(state->entry.affinity);
+                SetWindowTextW(state->hBtnAff, affLabel.c_str());
+            }
+            break;
+
+        case ID_MOD_BTN_SAVE: {
+            int pIdx = (int)SendMessageW(state->hCombo, CB_GETCURSEL, 0, 0);
+            if (pIdx < 0 || pIdx >= PRIO_COUNT) pIdx = 2;
+            state->entry.priority = PRIO_LIST[pIdx].value;
+            state->entry.efficiency = (SendMessageW(state->hChkEco, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            state->accepted = true;
+            DestroyWindow(hwnd);
+            break;
+        }
+
+        case ID_MOD_BTN_CANCEL:
+            state->accepted = false;
+            DestroyWindow(hwnd);
+            break;
+        }
+        break;
+
+    case WM_CLOSE:
+        if (state) state->accepted = false;
+        DestroyWindow(hwnd);
+        break;
+
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    return 0;
+}
+
+bool PromptModifyRuleDialog(HWND owner, const std::wstring& exeName, RuleEntry& inOutEntry) {
+    static bool registered = false;
+    HINSTANCE hInst = (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE);
+    if (!registered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = ModifyRuleWndProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = L"MiniProcGovModRuleDlg";
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassW(&wc);
+        registered = true;
+    }
+
+    ModifyRuleDlgState state{};
+    state.exeName = exeName;
+    state.entry = inOutEntry;
+
+    EnableWindow(owner, FALSE);
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"MiniProcGovModRuleDlg", L"Modify Rule",
+        WS_CAPTION | WS_SYSMENU | WS_POPUP,
+        CW_USEDEFAULT, CW_USEDEFAULT, 354, 194,
+        owner, nullptr, hInst, &state
+    );
+    ShowWindow(dlg, SW_SHOW);
+
+    MSG msg{};
+    while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+
+    if (state.accepted) {
+        inOutEntry = state.entry;
+        return true;
+    }
+    return false;
+}
+
 void ExportRulesDialog(HWND hwnd) {
     wchar_t fileBuf[MAX_PATH] = L"miniprocgov-rules.txt";
     OPENFILENAMEW ofn{};
@@ -730,6 +922,34 @@ void ShowTrayMenu(HWND hwnd) {
     DestroyMenu(hMenu);
 }
 
+void ShowListContextMenu(HWND hwnd, HWND listHwnd, bool isRulesList) {
+    POINT pt{};
+    GetCursorPos(&pt);
+    POINT clientPt = pt;
+    ScreenToClient(listHwnd, &clientPt);
+    LRESULT hit = SendMessageW(listHwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(clientPt.x, clientPt.y));
+    if (HIWORD(hit) == 0) {
+        SendMessageW(listHwnd, LB_SETCURSEL, (WPARAM)LOWORD(hit), 0);
+    }
+
+    HMENU hMenu = CreatePopupMenu();
+    if (!isRulesList) {
+        AppendMenuW(hMenu, MF_STRING, ID_CTX_PROC_SET, L"Set Tree Now");
+        AppendMenuW(hMenu, MF_STRING, ID_CTX_PROC_SAVE, L"Save Rule");
+        AppendMenuW(hMenu, MF_STRING, ID_CTX_PROC_AFF, L"Affinity...");
+    } else {
+        AppendMenuW(hMenu, MF_STRING, ID_CTX_RULE_MOD, L"Modify Rule...");
+        AppendMenuW(hMenu, MF_STRING, ID_CTX_RULE_APPLY, L"Apply Tree Now");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hMenu, MF_STRING, ID_CTX_RULE_DEL, L"Delete Rule");
+    }
+
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(hMenu);
+}
+
 int GetSelectedPriorityIndex() {
     int pIdx = (int)SendMessageW(hComboPrio, CB_GETCURSEL, 0, 0);
     if (pIdx < 0 || pIdx >= PRIO_COUNT) return 2;
@@ -771,7 +991,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Make(L"BUTTON", L"Save Rule", 0, 117, 295, 98, 26, ID_BTN_ADD_RULE);
         Make(L"BUTTON", L"Refresh", 0, 222, 295, 98, 26, ID_BTN_REFRESH);
 
-        Make(L"STATIC", L"Rules (.exe tree):", 0, 340, 12, 145, 18, 0);
+        Make(L"STATIC", L"Rules (.exe tree):", 0, 340, 12, 130, 18, 0);
         hChkAutoTree = Make(L"BUTTON", L"Watch Sub-Procs", BS_AUTOCHECKBOX, 535, 11, 125, 20, ID_CHK_AUTO_TREE);
         SendMessageW(hChkAutoTree, BM_SETCHECK, BST_CHECKED, 0);
 
@@ -781,12 +1001,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hEditManualExe = Make(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 408, 212, 152, 22, ID_EDIT_MANUAL_EXE);
         Make(L"BUTTON", L"Add", 0, 568, 212, 92, 23, ID_BTN_ADD_MANUAL);
 
-        Make(L"BUTTON", L"Apply All Trees", 0, 340, 244, 102, 26, ID_BTN_APPLY_ALL);
-        Make(L"BUTTON", L"Delete", 0, 449, 244, 102, 26, ID_BTN_DEL_RULE);
-        Make(L"BUTTON", L"Export", 0, 340, 276, 155, 26, ID_BTN_EXPORT);
-        Make(L"BUTTON", L"Import", 0, 505, 276, 155, 26, ID_BTN_IMPORT);
+        Make(L"BUTTON", L"Apply All", 0, 340, 244, 102, 26, ID_BTN_APPLY_ALL);
+        Make(L"BUTTON", L"Modify", 0, 449, 244, 102, 26, ID_BTN_MOD_RULE);
+        Make(L"BUTTON", L"Delete", 0, 558, 244, 102, 26, ID_BTN_DEL_RULE);
 
-        hStatus = Make(L"STATIC", L"Ready. Admin + lock guard + affinity active.", 0, 12, 332, 648, 20, ID_STATUS);
+        Make(L"BUTTON", L"Export", 0, 340, 276, 102, 26, ID_BTN_EXPORT);
+        Make(L"BUTTON", L"Import", 0, 449, 276, 102, 26, ID_BTN_IMPORT);
+        hChkStartup = Make(L"BUTTON", L"Task Startup", BS_AUTOCHECKBOX, 558, 279, 105, 20, ID_CHK_STARTUP);
+        SendMessageW(hChkStartup, BM_SETCHECK, IsStartupTaskRegistered() ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        hStatus = Make(L"STATIC", L"Ready. Admin + lock + affinity + task startup.", 0, 12, 332, 648, 20, ID_STATUS);
 
         LoadRules();
         RefreshRulesUI();
@@ -797,6 +1021,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetStatus(L"Loaded rules & applied to " + std::to_wstring(n) + L" tree process(es).");
         }
         SetTimer(hwnd, ID_TIMER_TREE, 1500, nullptr);
+        break;
+    }
+
+    case WM_CONTEXTMENU: {
+        HWND target = (HWND)wp;
+        if (target == hListProc) {
+            ShowListContextMenu(hwnd, hListProc, false);
+            return 0;
+        }
+        if (target == hListRules) {
+            ShowListContextMenu(hwnd, hListRules, true);
+            return 0;
+        }
         break;
     }
 
@@ -845,18 +1082,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
 
         case ID_BTN_AFFINITY:
+        case ID_CTX_PROC_AFF:
             if (PromptAffinityDialog(hwnd, g_selectedAffinity)) {
                 UpdateAffinityButtonText();
                 SetStatus(L"Selected affinity: " + AffinityToText(g_selectedAffinity));
             }
             break;
 
+        case ID_CHK_STARTUP: {
+            bool enable = (SendMessageW(hChkStartup, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            std::wstring statusMsg;
+            if (!SetStartupTaskEnabled(enable, statusMsg)) {
+                SendMessageW(hChkStartup, BM_SETCHECK, enable ? BST_UNCHECKED : BST_CHECKED, 0);
+            }
+            SetStatus(statusMsg);
+            break;
+        }
+
         case ID_BTN_REFRESH:
             RefreshProcesses();
             SetStatus(L"Refreshed.");
             break;
 
-        case ID_BTN_SET: {
+        case ID_BTN_SET:
+        case ID_CTX_PROC_SET: {
             int sel = (int)SendMessageW(hListProc, LB_GETCURSEL, 0, 0);
             if (sel < 0 || sel >= (int)g_filteredExes.size()) {
                 SetStatus(L"Select an .exe first.");
@@ -869,7 +1118,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
 
-        case ID_BTN_ADD_RULE: {
+        case ID_BTN_ADD_RULE:
+        case ID_CTX_PROC_SAVE: {
             int sel = (int)SendMessageW(hListProc, LB_GETCURSEL, 0, 0);
             if (sel < 0 || sel >= (int)g_filteredExes.size()) {
                 SetStatus(L"Select an .exe to save.");
@@ -911,12 +1161,44 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
 
-        case ID_BTN_DEL_RULE: {
+        case ID_BTN_MOD_RULE:
+        case ID_CTX_RULE_MOD: {
             int sel = (int)SendMessageW(hListRules, LB_GETCURSEL, 0, 0);
-            if (sel < 0 || sel >= (int)g_rules.size()) break;
-            auto it = g_rules.begin();
-            std::advance(it, sel);
-            g_rules.erase(it);
+            if (sel < 0 || sel >= (int)g_ruleKeys.size()) {
+                SetStatus(L"Select a rule to modify.");
+                break;
+            }
+            const std::wstring& key = g_ruleKeys[sel];
+            auto it = g_rules.find(key);
+            if (it == g_rules.end()) break;
+
+            RuleEntry edited = it->second;
+            if (PromptModifyRuleDialog(hwnd, key, edited)) {
+                it->second = edited;
+                SaveRules();
+                RefreshRulesUI();
+                int n = ApplyPolicyToExeTree(key, edited.priority, edited.efficiency, edited.affinity);
+                SetStatus(L"Updated " + key + L" (applied to " + std::to_wstring(n) + L" tree process(es)).");
+            }
+            break;
+        }
+
+        case ID_CTX_RULE_APPLY: {
+            int sel = (int)SendMessageW(hListRules, LB_GETCURSEL, 0, 0);
+            if (sel < 0 || sel >= (int)g_ruleKeys.size()) break;
+            const std::wstring& key = g_ruleKeys[sel];
+            auto it = g_rules.find(key);
+            if (it == g_rules.end()) break;
+            int n = ApplyPolicyToExeTree(key, it->second.priority, it->second.efficiency, it->second.affinity);
+            SetStatus(L"Applied " + key + L" to " + std::to_wstring(n) + L" tree process(es).");
+            break;
+        }
+
+        case ID_BTN_DEL_RULE:
+        case ID_CTX_RULE_DEL: {
+            int sel = (int)SendMessageW(hListRules, LB_GETCURSEL, 0, 0);
+            if (sel < 0 || sel >= (int)g_ruleKeys.size()) break;
+            g_rules.erase(g_ruleKeys[sel]);
             SaveRules();
             RefreshRulesUI();
             SetStatus(L"Rule deleted.");
