@@ -162,7 +162,7 @@ std::filesystem::path GetRulesPath() {
 
 std::filesystem::path GetLockPath() {
     return GetExeDir() / L"ProcRule.lock";
-
+}
 
 void ImbueUtf8Safe(std::wios& stream) {
     try {
@@ -314,7 +314,7 @@ bool IsStartupTaskRegistered() {
         return (char)std::tolower(c);
     });
     if (lower.find("disabled") != std::string::npos) return false;
-    return lower.find("procRule") != std::string::npos;
+    return lower.find("procrule") != std::string::npos;
 }
 
 bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
@@ -939,7 +939,7 @@ bool PromptModifyRuleDialog(HWND owner, const std::wstring& exeName, RuleEntry& 
 }
 
 void ExportRulesDialog(HWND hwnd) {
-    wchar_t fileBuf[MAX_PATH] = L"ProcRule-rules.txt";
+    wchar_t fileBuf[MAX_PATH] = L"procrule-rules.txt";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -988,7 +988,7 @@ void AddTrayIcon(HWND hwnd) {
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(g_nid.szTip, L"Mini Process Governor");
+    wcscpy_s(g_nid.szTip, L"ProcRule");
     g_trayAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
 }
 
@@ -1373,7 +1373,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nShow) {
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(
-        0, L"ProcRule", L"Mini Process Governor",
+        0, L"ProcRule", L"ProcRule",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 684, 398,
         nullptr, nullptr, hInst, nullptr
