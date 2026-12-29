@@ -1,0 +1,25 @@
+name: Build MiniProcGov
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile MiniProcGov.exe
+        shell: cmd
+        run: cl /O1 /Os /GS- /EHsc MiniProcGov.cpp /link /OPT:REF /OPT:ICF user32.lib gdi32.lib kernel32.lib shell32.lib /OUT:MiniProcGov.exe
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniProcGov-win64
+          path: MiniProcGov.exe
