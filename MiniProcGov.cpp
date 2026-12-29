@@ -7,8 +7,11 @@
 #include <map>
 #include <fstream>
 #include <algorithm>
+#include <cwctype>
 
+#ifdef _MSC_VER
 #pragma comment(linker, "/SUBSYSTEM:WINDOWS")
+#endif
 
 enum {
     ID_LIST_PROC = 101,
@@ -54,11 +57,29 @@ bool g_forceExit = false;
 
 std::vector<ProcInfo> g_procs;
 std::map<std::wstring, DWORD> g_rules;
-const wchar_t* RULES_FILE = L"rules.txt";
 
 std::wstring ToLower(std::wstring s) {
-    std::transform(s.begin(), s.end(), s.begin(), ::towlower);
+    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t ch) {
+        return (wchar_t)std::towlower(ch);
+    });
     return s;
+}
+
+std::wstring Trim(const std::wstring& s) {
+    size_t start = s.find_first_not_of(L" \t\r\n");
+    if (start == std::wstring::npos) return L"";
+    size_t end = s.find_last_not_of(L" \t\r\n");
+    return s.substr(start, end - start + 1);
+}
+
+std::wstring GetRulesPath() {
+    wchar_t path[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return L"rules.txt";
+    std::wstring full(path);
+    size_t slash = full.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return L"rules.txt";
+    return full.substr(0, slash + 1) + L"rules.txt";
 }
 
 const wchar_t* PrioToText(DWORD p) {
@@ -68,11 +89,12 @@ const wchar_t* PrioToText(DWORD p) {
 }
 
 void SetStatus(const std::wstring& msg) {
-    SetWindowTextW(hStatus, msg.c_str());
+    if (hStatus) SetWindowTextW(hStatus, msg.c_str());
 }
 
 void SaveRules() {
-    std::wofstream f(RULES_FILE);
+    std::wofstream f(GetRulesPath());
+    if (!f.is_open()) return;
     for (const auto& kv : g_rules) {
         f << kv.first << L"=" << kv.second << L"\n";
     }
@@ -80,14 +102,28 @@ void SaveRules() {
 
 void LoadRules() {
     g_rules.clear();
-    std::wifstream f(RULES_FILE);
+    std::wifstream f(GetRulesPath());
+    if (!f.is_open()) return;
+
     std::wstring line;
     while (std::getline(f, line)) {
+        line = Trim(line);
+        if (line.empty()) continue;
         size_t eq = line.find(L'=');
-        if (eq != std::wstring::npos) {
-            std::wstring name = ToLower(line.substr(0, eq));
-            DWORD val = std::stoul(line.substr(eq + 1));
-            g_rules[name] = val;
+        if (eq == std::wstring::npos) continue;
+
+        std::wstring name = ToLower(Trim(line.substr(0, eq)));
+        std::wstring valStr = Trim(line.substr(eq + 1));
+        if (name.empty() || valStr.empty()) continue;
+
+        try {
+            unsigned long raw = std::stoul(valStr);
+            DWORD val = static_cast<DWORD>(raw);
+            if (PrioToText(val)[0] != L'U' || val == NORMAL_PRIORITY_CLASS) {
+                g_rules[name] = val;
+            }
+        } catch (...) {
+            continue;
         }
     }
 }
@@ -197,6 +233,12 @@ void ShowTrayMenu(HWND hwnd) {
     DestroyMenu(hMenu);
 }
 
+int GetSelectedPriorityIndex() {
+    int pIdx = (int)SendMessageW(hComboPrio, CB_GETCURSEL, 0, 0);
+    if (pIdx < 0 || pIdx >= PRIO_COUNT) return 2; // Normal
+    return pIdx;
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -281,8 +323,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case ID_BTN_SET: {
             int sel = (int)SendMessageW(hListProc, LB_GETCURSEL, 0, 0);
-            int pIdx = (int)SendMessageW(hComboPrio, CB_GETCURSEL, 0, 0);
-            if (sel == LB_ERR || sel >= (int)g_procs.size()) {
+            int pIdx = GetSelectedPriorityIndex();
+            if (sel < 0 || sel >= (int)g_procs.size()) {
                 SetStatus(L"Select a process first.");
                 break;
             }
@@ -295,8 +337,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case ID_BTN_ADD_RULE: {
             int sel = (int)SendMessageW(hListProc, LB_GETCURSEL, 0, 0);
-            int pIdx = (int)SendMessageW(hComboPrio, CB_GETCURSEL, 0, 0);
-            if (sel == LB_ERR || sel >= (int)g_procs.size()) {
+            int pIdx = GetSelectedPriorityIndex();
+            if (sel < 0 || sel >= (int)g_procs.size()) {
                 SetStatus(L"Select a process to save as a rule.");
                 break;
             }
@@ -311,7 +353,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case ID_BTN_DEL_RULE: {
             int sel = (int)SendMessageW(hListRules, LB_GETCURSEL, 0, 0);
-            if (sel == LB_ERR) break;
+            if (sel < 0 || sel >= (int)g_rules.size()) break;
             auto it = g_rules.begin();
             std::advance(it, sel);
             g_rules.erase(it);
