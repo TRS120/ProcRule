@@ -345,13 +345,13 @@ bool ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency, DWORD_PTR affini
     if (!hProc) return false;
 
     bool ok = true;
+    DWORD targetPrio = efficiency ? IDLE_PRIORITY_CLASS : prio;
     DWORD cur = GetPriorityClass(hProc);
-    if (cur != prio) {
-        if (!SetPriorityClass(hProc, prio)) ok = false;
+    if (cur != targetPrio) {
+        if (!SetPriorityClass(hProc, targetPrio)) ok = false;
     }
 
     if (efficiency) {
-        if (!SetPriorityClass(hProc, IDLE_PRIORITY_CLASS)) ok = false;
         if (!SetEfficiencyMode(hProc, true)) ok = false;
     } else {
         SetEfficiencyMode(hProc, false);
