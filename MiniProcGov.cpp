@@ -875,8 +875,7 @@ void ImportRulesDialog(HWND hwnd) {
         if (loaded >= 0) {
             SaveRules();
             RefreshRulesUI();
-            int n = EnforceRulesTreeOnce();
-            SetStatus(L"Imported " + std::to_wstring(loaded) + L" rule(s), applied to " + std::to_wstring(n) + L" tree process(es).");
+            SetStatus(L"Imported " + std::to_wstring(loaded) + L" rule(s) (not applied yet; click Apply All).");
         } else {
             SetStatus(L"Failed to import rules.");
         }
@@ -1029,7 +1028,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hChkStartup = Make(L"BUTTON", L"Task Startup", BS_AUTOCHECKBOX, 558, 279, 105, 20, ID_CHK_STARTUP);
         SendMessageW(hChkStartup, BM_SETCHECK, IsStartupTaskRegistered() ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        hStatus = Make(L"STATIC", L"Ready. Admin + lock + affinity + silent task startup.", 0, 12, 332, 648, 20, ID_STATUS);
+        hStatus = Make(L"STATIC", L"Ready. Rules saved without auto-applying.", 0, 12, 332, 648, 20, ID_STATUS);
 
         LoadRules();
         RefreshRulesUI();
@@ -1150,8 +1149,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_rules[exe] = RuleEntry{ PRIO_LIST[pIdx].value, eco, g_selectedAffinity };
             SaveRules();
             RefreshRulesUI();
-            int n = ApplyPolicyToExeTree(exe, PRIO_LIST[pIdx].value, eco, g_selectedAffinity);
-            SetStatus(L"Saved " + exe + L" (applied to " + std::to_wstring(n) + L" tree process(es)).");
+            SetStatus(L"Saved rule for " + exe + L" (click Apply All to enforce).");
             break;
         }
 
@@ -1168,9 +1166,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_rules[exe] = RuleEntry{ PRIO_LIST[pIdx].value, eco, g_selectedAffinity };
             SaveRules();
             RefreshRulesUI();
-            int n = ApplyPolicyToExeTree(exe, PRIO_LIST[pIdx].value, eco, g_selectedAffinity);
             SetWindowTextW(hEditManualExe, L"");
-            SetStatus(L"Added " + exe + L" (applied to " + std::to_wstring(n) + L" tree process(es)).");
+            SetStatus(L"Added rule for " + exe + L" (click Apply All to enforce).");
             break;
         }
 
