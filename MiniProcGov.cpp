@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <filesystem>
+#include <locale>
 
 #ifdef _MSC_VER
 #pragma comment(linker, "/SUBSYSTEM:WINDOWS")
@@ -86,6 +87,12 @@ struct SnapProc {
     std::wstring exe;
 };
 
+struct ApplyStats {
+    int applied = 0;
+    int unchanged = 0;
+    int denied = 0;
+};
+
 struct AffinityDlgState {
     DWORD_PTR mask = 0;
     DWORD_PTR systemMask = 0;
@@ -155,6 +162,14 @@ std::filesystem::path GetRulesPath() {
 
 std::filesystem::path GetLockPath() {
     return GetExeDir() / L"MiniProcGov.lock";
+}
+
+void ImbueUtf8Safe(std::wios& stream) {
+    try {
+        stream.imbue(std::locale(std::locale::classic(), new std::codecvt_utf8_utf16<wchar_t>));
+    } catch (...) {
+        // Fallback to default locale if codecvt is unavailable.
+    }
 }
 
 int GetLogicalCpuCount() {
@@ -229,18 +244,47 @@ bool IsCurrentProcessAdmin() {
     return isAdmin != FALSE;
 }
 
-bool RunHiddenProcess(const std::wstring& cmdLine, DWORD& exitCode) {
+bool RunHiddenProcessCapture(const std::wstring& cmdLine, DWORD& exitCode, std::string* output = nullptr) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (output) {
+        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return false;
+        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    }
+
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.dwFlags = STARTF_USESHOWWINDOW | (output ? STARTF_USESTDHANDLES : 0);
     si.wShowWindow = SW_HIDE;
+    if (output) {
+        si.hStdOutput = hWrite;
+        si.hStdError = hWrite;
+    }
 
     PROCESS_INFORMATION pi{};
     std::wstring mutableCmd = cmdLine;
-    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
+    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, output ? TRUE : FALSE,
                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (hRead) CloseHandle(hRead);
+        if (hWrite) CloseHandle(hWrite);
         return false;
     }
+
+    if (hWrite) CloseHandle(hWrite);
+
+    if (output) {
+        char buf[512];
+        DWORD bytesRead = 0;
+        while (ReadFile(hRead, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0) {
+            buf[bytesRead] = '\0';
+            output->append(buf, bytesRead);
+        }
+        CloseHandle(hRead);
+    }
+
     WaitForSingleObject(pi.hProcess, 10000);
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hThread);
@@ -248,10 +292,29 @@ bool RunHiddenProcess(const std::wstring& cmdLine, DWORD& exitCode) {
     return true;
 }
 
+bool IsPidAlive(DWORD pid) {
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    DWORD exitCode = 0;
+    bool alive = GetExitCodeProcess(h, &exitCode) && exitCode == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+
 bool IsStartupTaskRegistered() {
     DWORD code = 1;
-    if (!RunHiddenProcess(L"schtasks.exe /Query /TN \"MiniProcGov\"", code)) return false;
-    return code == 0;
+    std::string out;
+    if (!RunHiddenProcessCapture(L"schtasks.exe /Query /TN \"MiniProcGov\" /FO CSV /NH", code, &out)) {
+        return false;
+    }
+    if (code != 0) return false;
+    std::string lower = out;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return (char)std::tolower(c);
+    });
+    if (lower.find("disabled") != std::string::npos) return false;
+    return lower.find("miniprocgov") != std::string::npos;
 }
 
 bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
@@ -260,14 +323,14 @@ bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
         std::wstring exePath = GetExePath().wstring();
         std::wstring cmd = L"schtasks.exe /Create /TN \"MiniProcGov\" /TR \"\\\"" + exePath +
                            L"\\\" --tray\" /SC ONLOGON /RL HIGHEST /F";
-        if (!RunHiddenProcess(cmd, code) || code != 0) {
+        if (!RunHiddenProcessCapture(cmd, code) || code != 0) {
             errMsg = L"Failed to register Task Scheduler startup.";
             return false;
         }
         errMsg = L"Task Scheduler startup enabled (Silent Tray, OnLogon, Highest).";
         return true;
     } else {
-        if (!RunHiddenProcess(L"schtasks.exe /Delete /TN \"MiniProcGov\" /F", code) || code != 0) {
+        if (!RunHiddenProcessCapture(L"schtasks.exe /Delete /TN \"MiniProcGov\" /F", code) || code != 0) {
             errMsg = L"Failed to remove Task Scheduler startup.";
             return false;
         }
@@ -283,10 +346,16 @@ struct LockGuard {
     explicit LockGuard(const std::filesystem::path& p) : path(p) {
         std::error_code ec;
         if (std::filesystem::exists(path, ec)) {
-            acquired = false;
-            return;
+            DWORD oldPid = 0;
+            std::wifstream in(path);
+            if (in.is_open()) in >> oldPid;
+            if (IsPidAlive(oldPid)) {
+                acquired = false;
+                return;
+            }
+            std::filesystem::remove(path, ec);
         }
-        std::wofstream f(path);
+        std::wofstream f(path, std::ios::trunc);
         if (f.is_open()) {
             f << GetCurrentProcessId() << L"\n";
             acquired = true;
@@ -334,23 +403,30 @@ bool SetEfficiencyMode(HANDLE hProc, bool enable) {
     return SetProcessInformation(hProc, ProcessPowerThrottling, &state, sizeof(state)) != FALSE;
 }
 
-bool ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency, DWORD_PTR affinityMask) {
+void ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency, DWORD_PTR affinityMask, ApplyStats& stats) {
     HANDLE hProc = OpenProcess(
         PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
         FALSE,
         pid
     );
-    if (!hProc) return false;
+    if (!hProc) {
+        ++stats.denied;
+        return;
+    }
 
-    bool ok = true;
+    bool changed = false;
+    bool failed = false;
+
     DWORD targetPrio = efficiency ? IDLE_PRIORITY_CLASS : prio;
     DWORD cur = GetPriorityClass(hProc);
-    if (cur != targetPrio) {
-        if (!SetPriorityClass(hProc, targetPrio)) ok = false;
+    if (cur != 0 && cur != targetPrio) {
+        if (SetPriorityClass(hProc, targetPrio)) changed = true;
+        else failed = true;
     }
 
     if (efficiency) {
-        if (!SetEfficiencyMode(hProc, true)) ok = false;
+        if (!SetEfficiencyMode(hProc, true)) failed = true;
+        else changed = true;
     } else {
         SetEfficiencyMode(hProc, false);
     }
@@ -358,18 +434,28 @@ bool ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency, DWORD_PTR affini
     if (affinityMask != 0) {
         DWORD_PTR sysMask = GetSystemAffinityMaskSafe();
         DWORD_PTR validMask = affinityMask & sysMask;
-        if (validMask != 0) {
-            if (!SetProcessAffinityMask(hProc, validMask)) ok = false;
+        DWORD_PTR curProcMask = 0, curSysMask = 0;
+        bool needAff = true;
+        if (GetProcessAffinityMask(hProc, &curProcMask, &curSysMask)) {
+            if (curProcMask == validMask) needAff = false;
+        }
+        if (validMask != 0 && needAff) {
+            if (SetProcessAffinityMask(hProc, validMask)) changed = true;
+            else failed = true;
         }
     }
 
     CloseHandle(hProc);
-    return ok;
+
+    if (changed) ++stats.applied;
+    else if (failed) ++stats.denied;
+    else ++stats.unchanged;
 }
 
 bool SaveRulesToFile(const std::filesystem::path& filePath) {
-    std::wofstream f(filePath);
+    std::wofstream f(filePath, std::ios::trunc);
     if (!f.is_open()) return false;
+    ImbueUtf8Safe(f);
     for (const auto& kv : g_rules) {
         f << kv.first << L"="
           << kv.second.priority << L"|"
@@ -382,6 +468,7 @@ bool SaveRulesToFile(const std::filesystem::path& filePath) {
 int LoadRulesFromFile(const std::filesystem::path& filePath, bool merge) {
     std::wifstream f(filePath);
     if (!f.is_open()) return -1;
+    ImbueUtf8Safe(f);
 
     if (!merge) g_rules.clear();
 
@@ -493,12 +580,13 @@ void RefreshProcesses() {
 }
 
 // Rule-gated tree enforcement: only applies if a rule exists in g_rules.
-int ApplyRuleToExeTree(const std::wstring& exeName) {
+ApplyStats ApplyRuleToExeTree(const std::wstring& exeName) {
+    ApplyStats stats{};
     std::wstring target = NormalizeExeName(exeName);
-    if (target.empty()) return 0;
+    if (target.empty()) return stats;
 
     auto itRoot = g_rules.find(target);
-    if (itRoot == g_rules.end()) return 0;
+    if (itRoot == g_rules.end()) return stats;
 
     auto procs = CaptureProcessSnapshot();
     std::map<DWORD, std::vector<DWORD>> children;
@@ -513,14 +601,11 @@ int ApplyRuleToExeTree(const std::wstring& exeName) {
         }
     }
 
-    int applied = 0;
     while (!queue.empty()) {
         auto [pid, rule] = queue.front();
         queue.pop_front();
 
-        if (ApplyProcessPolicy(pid, rule.priority, rule.efficiency, rule.affinity)) {
-            ++applied;
-        }
+        ApplyProcessPolicy(pid, rule.priority, rule.efficiency, rule.affinity, stats);
 
         auto itChild = children.find(pid);
         if (itChild != children.end()) {
@@ -539,11 +624,12 @@ int ApplyRuleToExeTree(const std::wstring& exeName) {
             }
         }
     }
-    return applied;
+    return stats;
 }
 
-int EnforceRulesTreeOnce() {
-    if (g_rules.empty()) return 0;
+ApplyStats EnforceRulesTreeOnce() {
+    ApplyStats stats{};
+    if (g_rules.empty()) return stats;
 
     auto procs = CaptureProcessSnapshot();
     std::map<DWORD, std::vector<DWORD>> children;
@@ -584,13 +670,16 @@ int EnforceRulesTreeOnce() {
         }
     }
 
-    int applied = 0;
     for (const auto& kv : assigned) {
-        if (ApplyProcessPolicy(kv.first, kv.second.priority, kv.second.efficiency, kv.second.affinity)) {
-            ++applied;
-        }
+        ApplyProcessPolicy(kv.first, kv.second.priority, kv.second.efficiency, kv.second.affinity, stats);
     }
-    return applied;
+    return stats;
+}
+
+std::wstring FormatStats(const std::wstring& prefix, const ApplyStats& s) {
+    return prefix + L" (applied: " + std::to_wstring(s.applied) +
+           L", ok/same: " + std::to_wstring(s.unchanged) +
+           L", denied: " + std::to_wstring(s.denied) + L")";
 }
 
 LRESULT CALLBACK AffinityWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1042,10 +1131,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RefreshProcesses();
         UpdateAffinityButtonText();
         if (!g_rules.empty()) {
-            int n = EnforceRulesTreeOnce();
-            SetStatus(L"Loaded rules & applied to " + std::to_wstring(n) + L" tree process(es).");
+            ApplyStats s = EnforceRulesTreeOnce();
+            SetStatus(FormatStats(L"Loaded rules", s));
         }
-        SetTimer(hwnd, ID_TIMER_TREE, 1500, nullptr);
+        SetTimer(hwnd, ID_TIMER_TREE, 2500, nullptr);
         break;
     }
 
@@ -1096,8 +1185,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
 
         case ID_TRAY_ENFORCE: {
-            int n = EnforceRulesTreeOnce();
-            SetStatus(L"Applied rules to " + std::to_wstring(n) + L" tree process(es).");
+            ApplyStats s = EnforceRulesTreeOnce();
+            SetStatus(FormatStats(L"Enforced rules", s));
             break;
         }
 
@@ -1165,8 +1254,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case ID_BTN_APPLY_ALL: {
-            int n = EnforceRulesTreeOnce();
-            SetStatus(L"Applied all rules to " + std::to_wstring(n) + L" tree process(es).");
+            ApplyStats s = EnforceRulesTreeOnce();
+            SetStatus(FormatStats(L"Applied all rules", s));
             break;
         }
 
@@ -1186,8 +1275,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 it->second = edited;
                 SaveRules();
                 RefreshRulesUI();
-                int n = ApplyRuleToExeTree(key);
-                SetStatus(L"Updated rule " + key + L" (applied to " + std::to_wstring(n) + L" tree process(es)).");
+                ApplyStats s = ApplyRuleToExeTree(key);
+                SetStatus(FormatStats(L"Updated " + key, s));
             }
             break;
         }
@@ -1196,8 +1285,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int sel = (int)SendMessageW(hListRules, LB_GETCURSEL, 0, 0);
             if (sel < 0 || sel >= (int)g_ruleKeys.size()) break;
             const std::wstring& key = g_ruleKeys[sel];
-            int n = ApplyRuleToExeTree(key);
-            SetStatus(L"Applied rule " + key + L" to " + std::to_wstring(n) + L" tree process(es).");
+            ApplyStats s = ApplyRuleToExeTree(key);
+            SetStatus(FormatStats(L"Applied " + key, s));
             break;
         }
 
@@ -1208,7 +1297,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_rules.erase(g_ruleKeys[sel]);
             SaveRules();
             RefreshRulesUI();
-            SetStatus(L"Rule deleted.");
+            SetStatus(L"Rule deleted (active processes are not reverted).");
             break;
         }
 
