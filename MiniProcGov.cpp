@@ -27,7 +27,6 @@ enum {
     ID_CHK_STARTUP,
     ID_BTN_AFFINITY,
     ID_CHK_AUTO_TREE,
-    ID_BTN_SET,
     ID_BTN_REFRESH,
     ID_BTN_ADD_RULE,
     ID_BTN_MOD_RULE,
@@ -44,8 +43,7 @@ enum {
     ID_TRAY_OPEN = 201,
     ID_TRAY_ENFORCE,
     ID_TRAY_EXIT,
-    ID_CTX_PROC_SET = 301,
-    ID_CTX_PROC_SAVE,
+    ID_CTX_PROC_SAVE = 301,
     ID_CTX_PROC_AFF,
     ID_CTX_RULE_MOD = 321,
     ID_CTX_RULE_APPLY,
@@ -494,20 +492,23 @@ void RefreshProcesses() {
     ApplySearchFilter();
 }
 
-int ApplyPolicyToExeTree(const std::wstring& exeName, DWORD prio, bool efficiency, DWORD_PTR affinity) {
+// Rule-gated tree enforcement: only applies if a rule exists in g_rules.
+int ApplyRuleToExeTree(const std::wstring& exeName) {
     std::wstring target = NormalizeExeName(exeName);
     if (target.empty()) return 0;
+
+    auto itRoot = g_rules.find(target);
+    if (itRoot == g_rules.end()) return 0;
 
     auto procs = CaptureProcessSnapshot();
     std::map<DWORD, std::vector<DWORD>> children;
     std::deque<std::pair<DWORD, RuleEntry>> queue;
     std::set<DWORD> visited;
 
-    RuleEntry rootRule{ prio, efficiency, affinity };
     for (const auto& p : procs) {
         children[p.parentPid].push_back(p.pid);
         if (p.exe == target) {
-            queue.push_back({ p.pid, rootRule });
+            queue.push_back({ p.pid, itRoot->second });
             visited.insert(p.pid);
         }
     }
@@ -525,7 +526,15 @@ int ApplyPolicyToExeTree(const std::wstring& exeName, DWORD prio, bool efficienc
         if (itChild != children.end()) {
             for (DWORD childPid : itChild->second) {
                 if (visited.insert(childPid).second) {
-                    queue.push_back({ childPid, rule });
+                    RuleEntry nextRule = rule;
+                    for (const auto& p : procs) {
+                        if (p.pid == childPid) {
+                            auto itOwn = g_rules.find(p.exe);
+                            if (itOwn != g_rules.end()) nextRule = itOwn->second;
+                            break;
+                        }
+                    }
+                    queue.push_back({ childPid, nextRule });
                 }
             }
         }
@@ -934,12 +943,11 @@ void ShowListContextMenu(HWND hwnd, HWND listHwnd, bool isRulesList) {
 
     HMENU hMenu = CreatePopupMenu();
     if (!isRulesList) {
-        AppendMenuW(hMenu, MF_STRING, ID_CTX_PROC_SET, L"Set Tree Now");
-        AppendMenuW(hMenu, MF_STRING, ID_CTX_PROC_SAVE, L"Save Rule");
-        AppendMenuW(hMenu, MF_STRING, ID_CTX_PROC_AFF, L"Affinity...");
+        AppendMenuW(hMenu, MF_STRING, ID_CTX_PROC_SAVE, L"Add Rule");
+        AppendMenuW(hMenu, MF_STRING, ID_CTX_PROC_AFF, L"Affinity (For Rule)...");
     } else {
         AppendMenuW(hMenu, MF_STRING, ID_CTX_RULE_MOD, L"Modify Rule...");
-        AppendMenuW(hMenu, MF_STRING, ID_CTX_RULE_APPLY, L"Apply Tree Now");
+        AppendMenuW(hMenu, MF_STRING, ID_CTX_RULE_APPLY, L"Apply Rule Tree Now");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, ID_CTX_RULE_DEL, L"Delete Rule");
     }
@@ -1005,9 +1013,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hChkEco = Make(L"BUTTON", L"Efficiency Mode", BS_AUTOCHECKBOX, 190, 239, 130, 20, ID_CHK_ECO);
         hBtnAffinity = Make(L"BUTTON", L"Cores: All", 0, 12, 266, 308, 23, ID_BTN_AFFINITY);
 
-        Make(L"BUTTON", L"Set Tree", 0, 12, 295, 98, 26, ID_BTN_SET);
-        Make(L"BUTTON", L"Save Rule", 0, 117, 295, 98, 26, ID_BTN_ADD_RULE);
-        Make(L"BUTTON", L"Refresh", 0, 222, 295, 98, 26, ID_BTN_REFRESH);
+        Make(L"BUTTON", L"Add Rule", 0, 12, 295, 150, 26, ID_BTN_ADD_RULE);
+        Make(L"BUTTON", L"Refresh",  0, 170, 295, 150, 26, ID_BTN_REFRESH);
 
         Make(L"STATIC", L"Rules (.exe tree):", 0, 340, 12, 130, 18, 0);
         hChkAutoTree = Make(L"BUTTON", L"Watch Sub-Procs", BS_AUTOCHECKBOX, 535, 11, 125, 20, ID_CHK_AUTO_TREE);
@@ -1020,15 +1027,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Make(L"BUTTON", L"Add", 0, 568, 212, 92, 23, ID_BTN_ADD_MANUAL);
 
         Make(L"BUTTON", L"Apply All", 0, 340, 244, 102, 26, ID_BTN_APPLY_ALL);
-        Make(L"BUTTON", L"Modify", 0, 449, 244, 102, 26, ID_BTN_MOD_RULE);
-        Make(L"BUTTON", L"Delete", 0, 558, 244, 102, 26, ID_BTN_DEL_RULE);
+        Make(L"BUTTON", L"Modify",    0, 449, 244, 102, 26, ID_BTN_MOD_RULE);
+        Make(L"BUTTON", L"Delete",    0, 558, 244, 102, 26, ID_BTN_DEL_RULE);
 
         Make(L"BUTTON", L"Export", 0, 340, 276, 102, 26, ID_BTN_EXPORT);
         Make(L"BUTTON", L"Import", 0, 449, 276, 102, 26, ID_BTN_IMPORT);
         hChkStartup = Make(L"BUTTON", L"Task Startup", BS_AUTOCHECKBOX, 558, 279, 105, 20, ID_CHK_STARTUP);
         SendMessageW(hChkStartup, BM_SETCHECK, IsStartupTaskRegistered() ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        hStatus = Make(L"STATIC", L"Ready. Rules saved without auto-applying.", 0, 12, 332, 648, 20, ID_STATUS);
+        hStatus = Make(L"STATIC", L"Ready. Rules-only enforcement active.", 0, 12, 332, 648, 20, ID_STATUS);
 
         LoadRules();
         RefreshRulesUI();
@@ -1103,7 +1110,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_CTX_PROC_AFF:
             if (PromptAffinityDialog(hwnd, g_selectedAffinity)) {
                 UpdateAffinityButtonText();
-                SetStatus(L"Selected affinity: " + AffinityToText(g_selectedAffinity));
+                SetStatus(L"Rule affinity draft: " + AffinityToText(g_selectedAffinity));
             }
             break;
 
@@ -1122,25 +1129,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetStatus(L"Refreshed.");
             break;
 
-        case ID_BTN_SET:
-        case ID_CTX_PROC_SET: {
-            int sel = (int)SendMessageW(hListProc, LB_GETCURSEL, 0, 0);
-            if (sel < 0 || sel >= (int)g_filteredExes.size()) {
-                SetStatus(L"Select an .exe first.");
-                break;
-            }
-            int pIdx = GetSelectedPriorityIndex();
-            bool eco = IsEfficiencyChecked();
-            int n = ApplyPolicyToExeTree(g_filteredExes[sel], PRIO_LIST[pIdx].value, eco, g_selectedAffinity);
-            SetStatus(L"Applied to " + std::to_wstring(n) + L" tree process(es) of " + g_filteredExes[sel]);
-            break;
-        }
-
         case ID_BTN_ADD_RULE:
         case ID_CTX_PROC_SAVE: {
             int sel = (int)SendMessageW(hListProc, LB_GETCURSEL, 0, 0);
             if (sel < 0 || sel >= (int)g_filteredExes.size()) {
-                SetStatus(L"Select an .exe to save.");
+                SetStatus(L"Select an .exe to add rule.");
                 break;
             }
             std::wstring exe = NormalizeExeName(g_filteredExes[sel]);
@@ -1149,7 +1142,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_rules[exe] = RuleEntry{ PRIO_LIST[pIdx].value, eco, g_selectedAffinity };
             SaveRules();
             RefreshRulesUI();
-            SetStatus(L"Saved rule for " + exe + L" (click Apply All to enforce).");
+            SetStatus(L"Added rule for " + exe + L" (not applied yet; click Apply All).");
             break;
         }
 
@@ -1167,7 +1160,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SaveRules();
             RefreshRulesUI();
             SetWindowTextW(hEditManualExe, L"");
-            SetStatus(L"Added rule for " + exe + L" (click Apply All to enforce).");
+            SetStatus(L"Added rule for " + exe + L" (not applied yet; click Apply All).");
             break;
         }
 
@@ -1193,8 +1186,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 it->second = edited;
                 SaveRules();
                 RefreshRulesUI();
-                int n = ApplyPolicyToExeTree(key, edited.priority, edited.efficiency, edited.affinity);
-                SetStatus(L"Updated " + key + L" (applied to " + std::to_wstring(n) + L" tree process(es)).");
+                int n = ApplyRuleToExeTree(key);
+                SetStatus(L"Updated rule " + key + L" (applied to " + std::to_wstring(n) + L" tree process(es)).");
             }
             break;
         }
@@ -1203,10 +1196,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int sel = (int)SendMessageW(hListRules, LB_GETCURSEL, 0, 0);
             if (sel < 0 || sel >= (int)g_ruleKeys.size()) break;
             const std::wstring& key = g_ruleKeys[sel];
-            auto it = g_rules.find(key);
-            if (it == g_rules.end()) break;
-            int n = ApplyPolicyToExeTree(key, it->second.priority, it->second.efficiency, it->second.affinity);
-            SetStatus(L"Applied " + key + L" to " + std::to_wstring(n) + L" tree process(es).");
+            int n = ApplyRuleToExeTree(key);
+            SetStatus(L"Applied rule " + key + L" to " + std::to_wstring(n) + L" tree process(es).");
             break;
         }
 
