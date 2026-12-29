@@ -1178,6 +1178,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ApplySearchFilter();
             break;
         }
+        if (LOWORD(wp) == ID_LIST_RULES && HIWORD(wp) == LBN_DBLCLK) {
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(ID_BTN_MOD_RULE, 0), 0);
+            break;
+        }
 
         switch (LOWORD(wp)) {
         case ID_TRAY_OPEN:
