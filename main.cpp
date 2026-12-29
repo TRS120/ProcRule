@@ -818,7 +818,7 @@ bool PromptAffinityDialog(HWND owner, DWORD_PTR& inOutMask) {
         wc.lpszClassName = L"ProcRuleAffinityDlg";
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        g_nid.hIcon = LoadIconW((HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), MAKEINTRESOURCEW(101));
+        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
         RegisterClassW(&wc);
         registered = true;
     }
@@ -939,7 +939,7 @@ bool PromptModifyRuleDialog(HWND owner, const std::wstring& exeName, RuleEntry& 
         wc.lpszClassName = L"ProcRuleModRuleDlg";
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        g_nid.hIcon = LoadIconW((HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), MAKEINTRESOURCEW(101));
+        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
         RegisterClassW(&wc);
         registered = true;
     }
@@ -1017,12 +1017,16 @@ void ImportRulesDialog(HWND hwnd) {
 
 void AddTrayIcon(HWND hwnd) {
     if (g_trayAdded) return;
+    HINSTANCE hInst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+    HICON hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
+    if (!hIcon) hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = hwnd;
     g_nid.uID = 1;
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
-    g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    g_nid.hIcon = hIcon;
     wcscpy_s(g_nid.szTip, L"ProcRule");
     g_trayAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
 }
@@ -1405,7 +1409,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nShow) {
     wc.lpszClassName = L"ProcRule";
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    g_nid.hIcon = LoadIconW((HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), MAKEINTRESOURCEW(101));
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(
