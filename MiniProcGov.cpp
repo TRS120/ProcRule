@@ -10,6 +10,7 @@
 #include <set>
 #include <deque>
 #include <fstream>
+#include <sstream>
 #include <algorithm>
 #include <cwctype>
 #include <filesystem>
@@ -23,6 +24,7 @@ enum {
     ID_LIST_PROC,
     ID_COMBO_PRIO,
     ID_CHK_ECO,
+    ID_BTN_AFFINITY,
     ID_CHK_AUTO_TREE,
     ID_BTN_SET,
     ID_BTN_REFRESH,
@@ -39,7 +41,11 @@ enum {
     WM_TRAYICON = WM_APP + 1,
     ID_TRAY_OPEN = 201,
     ID_TRAY_ENFORCE,
-    ID_TRAY_EXIT
+    ID_TRAY_EXIT,
+    ID_AFF_CHK_BASE = 500,
+    ID_AFF_BTN_ALL = 900,
+    ID_AFF_BTN_OK,
+    ID_AFF_BTN_CANCEL
 };
 
 struct PrioItem {
@@ -60,6 +66,7 @@ static const int PRIO_COUNT = 6;
 struct RuleEntry {
     DWORD priority = NORMAL_PRIORITY_CLASS;
     bool efficiency = false;
+    DWORD_PTR affinity = 0; // 0 = All / unchanged
 };
 
 struct SnapProc {
@@ -68,11 +75,20 @@ struct SnapProc {
     std::wstring exe;
 };
 
-HWND hEditSearch, hListProc, hComboPrio, hChkEco, hChkAutoTree, hListRules, hEditManualExe, hStatus;
+struct AffinityDlgState {
+    DWORD_PTR mask = 0;
+    DWORD_PTR systemMask = 0;
+    int cpuCount = 1;
+    std::vector<HWND> checks;
+    bool accepted = false;
+};
+
+HWND hEditSearch, hListProc, hComboPrio, hChkEco, hBtnAffinity, hChkAutoTree, hListRules, hEditManualExe, hStatus;
 NOTIFYICONDATAW g_nid{};
 bool g_trayAdded = false;
 bool g_forceExit = false;
 
+DWORD_PTR g_selectedAffinity = 0; // 0 = All cores / no override
 std::vector<std::wstring> g_allExes;
 std::vector<std::wstring> g_filteredExes;
 std::map<std::wstring, RuleEntry> g_rules;
@@ -112,6 +128,64 @@ std::filesystem::path GetRulesPath() {
 
 std::filesystem::path GetLockPath() {
     return GetExeDir() / L"MiniProcGov.lock";
+}
+
+int GetLogicalCpuCount() {
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    int n = (int)si.dwNumberOfProcessors;
+    if (n < 1) n = 1;
+    if (n > 64) n = 64;
+    return n;
+}
+
+DWORD_PTR GetSystemAffinityMaskSafe() {
+    DWORD_PTR procMask = 0, sysMask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) && sysMask != 0) {
+        return sysMask;
+    }
+    int n = GetLogicalCpuCount();
+    if (n >= 64) return ~static_cast<DWORD_PTR>(0);
+    return (static_cast<DWORD_PTR>(1) << n) - 1;
+}
+
+std::wstring AffinityToText(DWORD_PTR mask) {
+    if (mask == 0) return L"All Cores";
+    DWORD_PTR sysMask = GetSystemAffinityMaskSafe();
+    if ((mask & sysMask) == sysMask) return L"All Cores";
+
+    std::vector<int> cores;
+    int n = GetLogicalCpuCount();
+    for (int i = 0; i < n; ++i) {
+        if (mask & (static_cast<DWORD_PTR>(1) << i)) {
+            cores.push_back(i);
+        }
+    }
+    if (cores.empty()) return L"All Cores";
+
+    std::wstring out = L"CPU ";
+    for (size_t i = 0; i < cores.size(); ++i) {
+        if (i > 0) out += L",";
+        out += std::to_wstring(cores[i]);
+    }
+    return out;
+}
+
+std::wstring MaskToHex(DWORD_PTR mask) {
+    std::wstringstream ss;
+    ss << std::hex << mask;
+    return ss.str();
+}
+
+DWORD_PTR HexToMask(const std::wstring& s) {
+    std::wstring t = Trim(s);
+    if (t.empty()) return 0;
+    if (t.rfind(L"0x", 0) == 0 || t.rfind(L"0X", 0) == 0) t = t.substr(2);
+    try {
+        return static_cast<DWORD_PTR>(std::stoull(t, nullptr, 16));
+    } catch (...) {
+        return 0;
+    }
 }
 
 bool IsCurrentProcessAdmin() {
@@ -163,6 +237,15 @@ void SetStatus(const std::wstring& msg) {
     if (hStatus) SetWindowTextW(hStatus, msg.c_str());
 }
 
+void UpdateAffinityButtonText() {
+    if (!hBtnAffinity) return;
+    if (g_selectedAffinity == 0) {
+        SetWindowTextW(hBtnAffinity, L"Cores: All");
+    } else {
+        SetWindowTextW(hBtnAffinity, AffinityToText(g_selectedAffinity).c_str());
+    }
+}
+
 bool SetEfficiencyMode(HANDLE hProc, bool enable) {
     PROCESS_POWER_THROTTLING_STATE state{};
     state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
@@ -171,7 +254,7 @@ bool SetEfficiencyMode(HANDLE hProc, bool enable) {
     return SetProcessInformation(hProc, ProcessPowerThrottling, &state, sizeof(state)) != FALSE;
 }
 
-bool ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency) {
+bool ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency, DWORD_PTR affinityMask) {
     HANDLE hProc = OpenProcess(
         PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
         FALSE,
@@ -192,6 +275,14 @@ bool ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency) {
         SetEfficiencyMode(hProc, false);
     }
 
+    if (affinityMask != 0) {
+        DWORD_PTR sysMask = GetSystemAffinityMaskSafe();
+        DWORD_PTR validMask = affinityMask & sysMask;
+        if (validMask != 0) {
+            if (!SetProcessAffinityMask(hProc, validMask)) ok = false;
+        }
+    }
+
     CloseHandle(hProc);
     return ok;
 }
@@ -200,7 +291,10 @@ bool SaveRulesToFile(const std::filesystem::path& filePath) {
     std::wofstream f(filePath);
     if (!f.is_open()) return false;
     for (const auto& kv : g_rules) {
-        f << kv.first << L"=" << kv.second.priority << L"|" << (kv.second.efficiency ? 1 : 0) << L"\n";
+        f << kv.first << L"="
+          << kv.second.priority << L"|"
+          << (kv.second.efficiency ? 1 : 0) << L"|"
+          << MaskToHex(kv.second.affinity) << L"\n";
     }
     return true;
 }
@@ -224,14 +318,26 @@ int LoadRulesFromFile(const std::filesystem::path& filePath, bool merge) {
         std::wstring rest = Trim(line.substr(eq + 1));
         if (exeName.empty() || rest.empty()) continue;
 
-        size_t pipe = rest.find(L'|');
-        std::wstring prioStr = (pipe == std::wstring::npos) ? rest : rest.substr(0, pipe);
-        std::wstring ecoStr  = (pipe == std::wstring::npos) ? L"0"  : rest.substr(pipe + 1);
+        size_t p1 = rest.find(L'|');
+        std::wstring prioStr = (p1 == std::wstring::npos) ? rest : rest.substr(0, p1);
+        std::wstring ecoStr = L"0";
+        std::wstring affStr = L"0";
+
+        if (p1 != std::wstring::npos) {
+            size_t p2 = rest.find(L'|', p1 + 1);
+            if (p2 == std::wstring::npos) {
+                ecoStr = rest.substr(p1 + 1);
+            } else {
+                ecoStr = rest.substr(p1 + 1, p2 - (p1 + 1));
+                affStr = rest.substr(p2 + 1);
+            }
+        }
 
         try {
             DWORD prio = static_cast<DWORD>(std::stoul(Trim(prioStr)));
             bool eco = (Trim(ecoStr) == L"1");
-            g_rules[exeName] = RuleEntry{ prio, eco };
+            DWORD_PTR aff = HexToMask(affStr);
+            g_rules[exeName] = RuleEntry{ prio, eco, aff };
             ++count;
         } catch (...) {
             continue;
@@ -252,7 +358,8 @@ void RefreshRulesUI() {
     SendMessageW(hListRules, LB_RESETCONTENT, 0, 0);
     for (const auto& kv : g_rules) {
         std::wstring item = kv.first + L"  ->  " + PrioToText(kv.second.priority);
-        if (kv.second.efficiency) item += L"  [Efficiency]";
+        if (kv.second.efficiency) item += L"  [Eco]";
+        if (kv.second.affinity != 0) item += L"  [" + AffinityToText(kv.second.affinity) + L"]";
         SendMessageW(hListRules, LB_ADDSTRING, 0, (LPARAM)item.c_str());
     }
 }
@@ -303,7 +410,7 @@ void RefreshProcesses() {
     ApplySearchFilter();
 }
 
-int ApplyPolicyToExeTree(const std::wstring& exeName, DWORD prio, bool efficiency) {
+int ApplyPolicyToExeTree(const std::wstring& exeName, DWORD prio, bool efficiency, DWORD_PTR affinity) {
     std::wstring target = NormalizeExeName(exeName);
     if (target.empty()) return 0;
 
@@ -312,7 +419,7 @@ int ApplyPolicyToExeTree(const std::wstring& exeName, DWORD prio, bool efficienc
     std::deque<std::pair<DWORD, RuleEntry>> queue;
     std::set<DWORD> visited;
 
-    RuleEntry rootRule{ prio, efficiency };
+    RuleEntry rootRule{ prio, efficiency, affinity };
     for (const auto& p : procs) {
         children[p.parentPid].push_back(p.pid);
         if (p.exe == target) {
@@ -326,7 +433,7 @@ int ApplyPolicyToExeTree(const std::wstring& exeName, DWORD prio, bool efficienc
         auto [pid, rule] = queue.front();
         queue.pop_front();
 
-        if (ApplyProcessPolicy(pid, rule.priority, rule.efficiency)) {
+        if (ApplyProcessPolicy(pid, rule.priority, rule.efficiency, rule.affinity)) {
             ++applied;
         }
 
@@ -386,11 +493,158 @@ int EnforceRulesTreeOnce() {
 
     int applied = 0;
     for (const auto& kv : assigned) {
-        if (ApplyProcessPolicy(kv.first, kv.second.priority, kv.second.efficiency)) {
+        if (ApplyProcessPolicy(kv.first, kv.second.priority, kv.second.efficiency, kv.second.affinity)) {
             ++applied;
         }
     }
     return applied;
+}
+
+LRESULT CALLBACK AffinityWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* state = reinterpret_cast<AffinityDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        state = reinterpret_cast<AffinityDlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)state);
+
+        HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        const int cols = 4;
+        const int startX = 14, startY = 14, cellW = 86, cellH = 24;
+
+        for (int i = 0; i < state->cpuCount; ++i) {
+            int col = i % cols;
+            int row = i / cols;
+            std::wstring label = L"CPU " + std::to_wstring(i);
+            HWND chk = CreateWindowW(
+                L"BUTTON", label.c_str(),
+                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                startX + col * cellW, startY + row * cellH, cellW - 6, 20,
+                hwnd, (HMENU)(INT_PTR)(ID_AFF_CHK_BASE + i), nullptr, nullptr
+            );
+            SendMessageW(chk, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+            DWORD_PTR bit = static_cast<DWORD_PTR>(1) << i;
+            bool enabled = (state->systemMask & bit) != 0;
+            EnableWindow(chk, enabled ? TRUE : FALSE);
+
+            bool checked = false;
+            if (state->mask == 0) {
+                checked = enabled;
+            } else {
+                checked = (state->mask & bit) != 0;
+            }
+            SendMessageW(chk, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+            state->checks.push_back(chk);
+        }
+
+        int rows = (state->cpuCount + cols - 1) / cols;
+        int btnY = startY + rows * cellH + 12;
+
+        HWND bAll = CreateWindowW(L"BUTTON", L"All Cores", WS_CHILD | WS_VISIBLE, 14, btnY, 96, 26, hwnd, (HMENU)ID_AFF_BTN_ALL, nullptr, nullptr);
+        HWND bOk  = CreateWindowW(L"BUTTON", L"OK",        WS_CHILD | WS_VISIBLE, 184, btnY, 84, 26, hwnd, (HMENU)ID_AFF_BTN_OK, nullptr, nullptr);
+        HWND bCan = CreateWindowW(L"BUTTON", L"Cancel",    WS_CHILD | WS_VISIBLE, 276, btnY, 84, 26, hwnd, (HMENU)ID_AFF_BTN_CANCEL, nullptr, nullptr);
+        SendMessageW(bAll, WM_SETFONT, (WPARAM)hFont, TRUE);
+        SendMessageW(bOk,  WM_SETFONT, (WPARAM)hFont, TRUE);
+        SendMessageW(bCan, WM_SETFONT, (WPARAM)hFont, TRUE);
+        break;
+    }
+
+    case WM_COMMAND:
+        if (!state) break;
+        switch (LOWORD(wp)) {
+        case ID_AFF_BTN_ALL:
+            for (int i = 0; i < (int)state->checks.size(); ++i) {
+                DWORD_PTR bit = static_cast<DWORD_PTR>(1) << i;
+                if (state->systemMask & bit) {
+                    SendMessageW(state->checks[i], BM_SETCHECK, BST_CHECKED, 0);
+                }
+            }
+            break;
+
+        case ID_AFF_BTN_OK: {
+            DWORD_PTR built = 0;
+            for (int i = 0; i < (int)state->checks.size(); ++i) {
+                if (SendMessageW(state->checks[i], BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                    built |= (static_cast<DWORD_PTR>(1) << i);
+                }
+            }
+            built &= state->systemMask;
+            if (built == 0) {
+                MessageBoxW(hwnd, L"Select at least one CPU core.", L"Affinity", MB_ICONWARNING | MB_OK);
+                break;
+            }
+            state->mask = (built == state->systemMask) ? 0 : built;
+            state->accepted = true;
+            DestroyWindow(hwnd);
+            break;
+        }
+
+        case ID_AFF_BTN_CANCEL:
+            state->accepted = false;
+            DestroyWindow(hwnd);
+            break;
+        }
+        break;
+
+    case WM_CLOSE:
+        if (state) state->accepted = false;
+        DestroyWindow(hwnd);
+        break;
+
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    return 0;
+}
+
+bool PromptAffinityDialog(HWND owner, DWORD_PTR& inOutMask) {
+    static bool registered = false;
+    HINSTANCE hInst = (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE);
+    if (!registered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = AffinityWndProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = L"MiniProcGovAffinityDlg";
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassW(&wc);
+        registered = true;
+    }
+
+    AffinityDlgState state{};
+    state.mask = inOutMask;
+    state.cpuCount = GetLogicalCpuCount();
+    state.systemMask = GetSystemAffinityMaskSafe();
+
+    int cols = 4;
+    int rows = (state.cpuCount + cols - 1) / cols;
+    int width = 390;
+    int height = 14 + rows * 24 + 12 + 26 + 46;
+
+    EnableWindow(owner, FALSE);
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"MiniProcGovAffinityDlg", L"CPU Affinity",
+        WS_CAPTION | WS_SYSMENU | WS_POPUP,
+        CW_USEDEFAULT, CW_USEDEFAULT, width, height,
+        owner, nullptr, hInst, &state
+    );
+    ShowWindow(dlg, SW_SHOW);
+
+    MSG msg{};
+    while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+
+    if (state.accepted) {
+        inOutMask = state.mask;
+        return true;
+    }
+    return false;
 }
 
 void ExportRulesDialog(HWND hwnd) {
@@ -502,19 +756,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         Make(L"STATIC", L"Search .exe:", 0, 12, 12, 75, 18, 0);
         hEditSearch = Make(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 90, 9, 230, 22, ID_EDIT_SEARCH);
-        hListProc = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 12, 38, 308, 200, ID_LIST_PROC);
+        hListProc = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 12, 38, 308, 194, ID_LIST_PROC);
 
-        Make(L"STATIC", L"Priority:", 0, 12, 248, 52, 18, 0);
-        hComboPrio = Make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 66, 245, 120, 160, ID_COMBO_PRIO);
+        Make(L"STATIC", L"Priority:", 0, 12, 240, 50, 18, 0);
+        hComboPrio = Make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 64, 237, 118, 160, ID_COMBO_PRIO);
         for (int i = 0; i < PRIO_COUNT; ++i)
             SendMessageW(hComboPrio, CB_ADDSTRING, 0, (LPARAM)PRIO_LIST[i].label);
         SendMessageW(hComboPrio, CB_SETCURSEL, 2, 0);
 
-        hChkEco = Make(L"BUTTON", L"Efficiency Mode", BS_AUTOCHECKBOX, 198, 247, 122, 20, ID_CHK_ECO);
+        hChkEco = Make(L"BUTTON", L"Efficiency Mode", BS_AUTOCHECKBOX, 190, 239, 130, 20, ID_CHK_ECO);
+        hBtnAffinity = Make(L"BUTTON", L"Cores: All", 0, 12, 266, 308, 23, ID_BTN_AFFINITY);
 
-        Make(L"BUTTON", L"Set Tree", 0, 12, 276, 98, 26, ID_BTN_SET);
-        Make(L"BUTTON", L"Save Rule", 0, 117, 276, 98, 26, ID_BTN_ADD_RULE);
-        Make(L"BUTTON", L"Refresh", 0, 222, 276, 98, 26, ID_BTN_REFRESH);
+        Make(L"BUTTON", L"Set Tree", 0, 12, 295, 98, 26, ID_BTN_SET);
+        Make(L"BUTTON", L"Save Rule", 0, 117, 295, 98, 26, ID_BTN_ADD_RULE);
+        Make(L"BUTTON", L"Refresh", 0, 222, 295, 98, 26, ID_BTN_REFRESH);
 
         Make(L"STATIC", L"Rules (.exe tree):", 0, 340, 12, 145, 18, 0);
         hChkAutoTree = Make(L"BUTTON", L"Watch Sub-Procs", BS_AUTOCHECKBOX, 535, 11, 125, 20, ID_CHK_AUTO_TREE);
@@ -531,11 +786,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Make(L"BUTTON", L"Export", 0, 340, 276, 155, 26, ID_BTN_EXPORT);
         Make(L"BUTTON", L"Import", 0, 505, 276, 155, 26, ID_BTN_IMPORT);
 
-        hStatus = Make(L"STATIC", L"Ready. Admin + lock guard active.", 0, 12, 316, 648, 20, ID_STATUS);
+        hStatus = Make(L"STATIC", L"Ready. Admin + lock guard + affinity active.", 0, 12, 332, 648, 20, ID_STATUS);
 
         LoadRules();
         RefreshRulesUI();
         RefreshProcesses();
+        UpdateAffinityButtonText();
         if (!g_rules.empty()) {
             int n = EnforceRulesTreeOnce();
             SetStatus(L"Loaded rules & applied to " + std::to_wstring(n) + L" tree process(es).");
@@ -588,6 +844,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             break;
 
+        case ID_BTN_AFFINITY:
+            if (PromptAffinityDialog(hwnd, g_selectedAffinity)) {
+                UpdateAffinityButtonText();
+                SetStatus(L"Selected affinity: " + AffinityToText(g_selectedAffinity));
+            }
+            break;
+
         case ID_BTN_REFRESH:
             RefreshProcesses();
             SetStatus(L"Refreshed.");
@@ -601,7 +864,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             int pIdx = GetSelectedPriorityIndex();
             bool eco = IsEfficiencyChecked();
-            int n = ApplyPolicyToExeTree(g_filteredExes[sel], PRIO_LIST[pIdx].value, eco);
+            int n = ApplyPolicyToExeTree(g_filteredExes[sel], PRIO_LIST[pIdx].value, eco, g_selectedAffinity);
             SetStatus(L"Applied to " + std::to_wstring(n) + L" tree process(es) of " + g_filteredExes[sel]);
             break;
         }
@@ -615,10 +878,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::wstring exe = NormalizeExeName(g_filteredExes[sel]);
             int pIdx = GetSelectedPriorityIndex();
             bool eco = IsEfficiencyChecked();
-            g_rules[exe] = RuleEntry{ PRIO_LIST[pIdx].value, eco };
+            g_rules[exe] = RuleEntry{ PRIO_LIST[pIdx].value, eco, g_selectedAffinity };
             SaveRules();
             RefreshRulesUI();
-            int n = ApplyPolicyToExeTree(exe, PRIO_LIST[pIdx].value, eco);
+            int n = ApplyPolicyToExeTree(exe, PRIO_LIST[pIdx].value, eco, g_selectedAffinity);
             SetStatus(L"Saved " + exe + L" (applied to " + std::to_wstring(n) + L" tree process(es)).");
             break;
         }
@@ -633,10 +896,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             int pIdx = GetSelectedPriorityIndex();
             bool eco = IsEfficiencyChecked();
-            g_rules[exe] = RuleEntry{ PRIO_LIST[pIdx].value, eco };
+            g_rules[exe] = RuleEntry{ PRIO_LIST[pIdx].value, eco, g_selectedAffinity };
             SaveRules();
             RefreshRulesUI();
-            int n = ApplyPolicyToExeTree(exe, PRIO_LIST[pIdx].value, eco);
+            int n = ApplyPolicyToExeTree(exe, PRIO_LIST[pIdx].value, eco, g_selectedAffinity);
             SetWindowTextW(hEditManualExe, L"");
             SetStatus(L"Added " + exe + L" (applied to " + std::to_wstring(n) + L" tree process(es)).");
             break;
@@ -724,7 +987,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     HWND hwnd = CreateWindowExW(
         0, L"MiniProcGov", L"Mini Process Governor",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 684, 382,
+        CW_USEDEFAULT, CW_USEDEFAULT, 684, 398,
         nullptr, nullptr, hInst, nullptr
     );
 
