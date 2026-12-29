@@ -15,7 +15,8 @@ jobs:
       - name: Build ProcRule.exe
         shell: pwsh
         run: |
-          g++ -Os -s -static -mwindows -municode main.cpp -lshell32 -lcomdlg32 -o ProcRule.exe
+          windres resource.rc -o resource.o
+          g++ -Os -s -static -mwindows -municode main.cpp resource.o -lshell32 -lcomdlg32 -o ProcRule.exe
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v6
