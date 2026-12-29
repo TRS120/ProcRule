@@ -1,11 +1,13 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <commdlg.h>
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 #include <fstream>
 #include <algorithm>
 #include <cwctype>
@@ -25,6 +27,8 @@ enum {
     ID_BTN_ADD_RULE,
     ID_BTN_DEL_RULE,
     ID_BTN_APPLY_ALL,
+    ID_BTN_EXPORT,
+    ID_BTN_IMPORT,
     ID_LIST_RULES,
     ID_EDIT_MANUAL_EXE,
     ID_BTN_ADD_MANUAL,
@@ -33,12 +37,6 @@ enum {
     ID_TRAY_OPEN = 201,
     ID_TRAY_ENFORCE,
     ID_TRAY_EXIT
-};
-
-struct ProcInfo {
-    DWORD pid;
-    std::wstring name;
-    std::wstring fullPath;
 };
 
 struct PrioItem {
@@ -66,9 +64,9 @@ NOTIFYICONDATAW g_nid{};
 bool g_trayAdded = false;
 bool g_forceExit = false;
 
-std::vector<ProcInfo> g_allProcs;
-std::vector<ProcInfo> g_filteredProcs;
-std::map<std::wstring, RuleEntry> g_rules; // key: lowercase full exe path or manual exe name
+std::vector<std::wstring> g_allExes;
+std::vector<std::wstring> g_filteredExes;
+std::map<std::wstring, RuleEntry> g_rules; // key: lowercase exe name (e.g. game.exe)
 
 std::wstring ToLower(std::wstring s) {
     std::transform(s.begin(), s.end(), s.begin(), [](wchar_t ch) {
@@ -82,6 +80,14 @@ std::wstring Trim(const std::wstring& s) {
     if (start == std::wstring::npos) return L"";
     size_t end = s.find_last_not_of(L" \t\r\n\"");
     return s.substr(start, end - start + 1);
+}
+
+std::wstring NormalizeExeName(const std::wstring& input) {
+    std::wstring t = ToLower(Trim(input));
+    if (t.empty()) return L"";
+    std::filesystem::path p(t);
+    std::wstring fname = p.filename().wstring();
+    return Trim(fname);
 }
 
 std::filesystem::path GetRulesPath() {
@@ -99,20 +105,6 @@ const wchar_t* PrioToText(DWORD p) {
 
 void SetStatus(const std::wstring& msg) {
     if (hStatus) SetWindowTextW(hStatus, msg.c_str());
-}
-
-std::wstring QueryFullExePath(DWORD pid) {
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) return L"";
-
-    wchar_t buf[MAX_PATH * 2]{};
-    DWORD size = (DWORD)(sizeof(buf) / sizeof(buf[0]));
-    std::wstring result;
-    if (QueryFullProcessImageNameW(hProc, 0, buf, &size)) {
-        result.assign(buf, size);
-    }
-    CloseHandle(hProc);
-    return result;
 }
 
 bool SetEfficiencyMode(HANDLE hProc, bool enable) {
@@ -148,19 +140,22 @@ bool ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency) {
     return ok;
 }
 
-void SaveRules() {
-    std::wofstream f(GetRulesPath());
-    if (!f.is_open()) return;
+bool SaveRulesToFile(const std::filesystem::path& filePath) {
+    std::wofstream f(filePath);
+    if (!f.is_open()) return false;
     for (const auto& kv : g_rules) {
         f << kv.first << L"=" << kv.second.priority << L"|" << (kv.second.efficiency ? 1 : 0) << L"\n";
     }
+    return true;
 }
 
-void LoadRules() {
-    g_rules.clear();
-    std::wifstream f(GetRulesPath());
-    if (!f.is_open()) return;
+int LoadRulesFromFile(const std::filesystem::path& filePath, bool merge) {
+    std::wifstream f(filePath);
+    if (!f.is_open()) return -1;
 
+    if (!merge) g_rules.clear();
+
+    int count = 0;
     std::wstring line;
     while (std::getline(f, line)) {
         line = Trim(line);
@@ -169,9 +164,9 @@ void LoadRules() {
         size_t eq = line.rfind(L'=');
         if (eq == std::wstring::npos) continue;
 
-        std::wstring pathKey = ToLower(Trim(line.substr(0, eq)));
+        std::wstring exeName = NormalizeExeName(line.substr(0, eq));
         std::wstring rest = Trim(line.substr(eq + 1));
-        if (pathKey.empty() || rest.empty()) continue;
+        if (exeName.empty() || rest.empty()) continue;
 
         size_t pipe = rest.find(L'|');
         std::wstring prioStr = (pipe == std::wstring::npos) ? rest : rest.substr(0, pipe);
@@ -180,19 +175,28 @@ void LoadRules() {
         try {
             DWORD prio = static_cast<DWORD>(std::stoul(Trim(prioStr)));
             bool eco = (Trim(ecoStr) == L"1");
-            RuleEntry entry{ prio, eco };
-            g_rules[pathKey] = entry;
+            g_rules[exeName] = RuleEntry{ prio, eco };
+            ++count;
         } catch (...) {
             continue;
         }
     }
+    return count;
+}
+
+void SaveRules() {
+    SaveRulesToFile(GetRulesPath());
+}
+
+void LoadRules() {
+    LoadRulesFromFile(GetRulesPath(), false);
 }
 
 void RefreshRulesUI() {
     SendMessageW(hListRules, LB_RESETCONTENT, 0, 0);
     for (const auto& kv : g_rules) {
         std::wstring item = kv.first + L"  ->  " + PrioToText(kv.second.priority);
-        if (kv.second.efficiency) item += L" [Efficiency Mode]";
+        if (kv.second.efficiency) item += L"  [Efficiency]";
         SendMessageW(hListRules, LB_ADDSTRING, 0, (LPARAM)item.c_str());
     }
 }
@@ -202,66 +206,128 @@ void ApplySearchFilter() {
     GetWindowTextW(hEditSearch, qBuf, MAX_PATH);
     std::wstring query = ToLower(Trim(qBuf));
 
-    g_filteredProcs.clear();
+    g_filteredExes.clear();
     SendMessageW(hListProc, LB_RESETCONTENT, 0, 0);
 
-    for (const auto& p : g_allProcs) {
-        std::wstring hayName = ToLower(p.name);
-        std::wstring hayPath = ToLower(p.fullPath);
-        if (query.empty() || hayName.find(query) != std::wstring::npos || hayPath.find(query) != std::wstring::npos) {
-            g_filteredProcs.push_back(p);
-            std::wstring display = p.fullPath.empty() ? p.name : p.fullPath;
-            display += L"  (PID: " + std::to_wstring(p.pid) + L")";
-            SendMessageW(hListProc, LB_ADDSTRING, 0, (LPARAM)display.c_str());
+    for (const auto& exe : g_allExes) {
+        if (query.empty() || exe.find(query) != std::wstring::npos) {
+            g_filteredExes.push_back(exe);
+            SendMessageW(hListProc, LB_ADDSTRING, 0, (LPARAM)exe.c_str());
         }
     }
 }
 
 void RefreshProcesses() {
-    g_allProcs.clear();
+    std::set<std::wstring> uniqueExes;
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ProcessID == 0) continue;
+                std::wstring exe = NormalizeExeName(pe.szExeFile);
+                if (!exe.empty()) uniqueExes.insert(exe);
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
 
+    g_allExes.assign(uniqueExes.begin(), uniqueExes.end());
+    ApplySearchFilter();
+}
+
+int ApplyPolicyToExeName(const std::wstring& exeName, DWORD prio, bool efficiency) {
+    std::wstring target = NormalizeExeName(exeName);
+    if (target.empty()) return 0;
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    int applied = 0;
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
             if (pe.th32ProcessID == 0) continue;
-            std::wstring full = QueryFullExePath(pe.th32ProcessID);
-            if (full.empty()) full = pe.szExeFile;
-            g_allProcs.push_back({ pe.th32ProcessID, pe.szExeFile, full });
+            if (NormalizeExeName(pe.szExeFile) == target) {
+                if (ApplyProcessPolicy(pe.th32ProcessID, prio, efficiency)) {
+                    ++applied;
+                }
+            }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-
-    std::sort(g_allProcs.begin(), g_allProcs.end(), [](const ProcInfo& a, const ProcInfo& b) {
-        return ToLower(a.fullPath) < ToLower(b.fullPath);
-    });
-
-    ApplySearchFilter();
+    return applied;
 }
 
 int EnforceRulesOnce() {
     if (g_rules.empty()) return 0;
-    RefreshProcesses();
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
 
     int applied = 0;
-    for (const auto& p : g_allProcs) {
-        std::wstring fullKey = ToLower(p.fullPath);
-        std::wstring nameKey = ToLower(p.name);
-
-        auto it = g_rules.find(fullKey);
-        if (it == g_rules.end()) {
-            it = g_rules.find(nameKey);
-        }
-        if (it != g_rules.end()) {
-            if (ApplyProcessPolicy(p.pid, it->second.priority, it->second.efficiency)) {
-                ++applied;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == 0) continue;
+            std::wstring exe = NormalizeExeName(pe.szExeFile);
+            auto it = g_rules.find(exe);
+            if (it != g_rules.end()) {
+                if (ApplyProcessPolicy(pe.th32ProcessID, it->second.priority, it->second.efficiency)) {
+                    ++applied;
+                }
             }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return applied;
+}
+
+void ExportRulesDialog(HWND hwnd) {
+    wchar_t fileBuf[MAX_PATH] = L"miniprocgov-rules.txt";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.lpstrDefExt = L"txt";
+
+    if (GetSaveFileNameW(&ofn)) {
+        if (SaveRulesToFile(fileBuf)) {
+            SetStatus(L"Exported rules to " + std::wstring(fileBuf));
+        } else {
+            SetStatus(L"Failed to export rules.");
         }
     }
-    return applied;
+}
+
+void ImportRulesDialog(HWND hwnd) {
+    wchar_t fileBuf[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+
+    if (GetOpenFileNameW(&ofn)) {
+        int loaded = LoadRulesFromFile(fileBuf, true);
+        if (loaded >= 0) {
+            SaveRules();
+            RefreshRulesUI();
+            int n = EnforceRulesOnce();
+            SetStatus(L"Imported " + std::to_wstring(loaded) + L" rule(s), applied to " + std::to_wstring(n) + L" process(es).");
+        } else {
+            SetStatus(L"Failed to import rules.");
+        }
+    }
 }
 
 void AddTrayIcon(HWND hwnd) {
@@ -324,33 +390,37 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return c;
         };
 
-        Make(L"STATIC", L"Search (.exe / path):", 0, 10, 8, 130, 18, 0);
-        hEditSearch = Make(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 140, 5, 250, 22, ID_EDIT_SEARCH);
+        // Left: Processes
+        Make(L"STATIC", L"Search .exe:", 0, 12, 12, 75, 18, 0);
+        hEditSearch = Make(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 90, 9, 230, 22, ID_EDIT_SEARCH);
+        hListProc = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 12, 38, 308, 200, ID_LIST_PROC);
 
-        hListProc = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 10, 34, 380, 220, ID_LIST_PROC);
-
-        Make(L"STATIC", L"Priority:", 0, 10, 264, 55, 18, 0);
-        hComboPrio = Make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 65, 260, 125, 160, ID_COMBO_PRIO);
+        Make(L"STATIC", L"Priority:", 0, 12, 248, 52, 18, 0);
+        hComboPrio = Make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 66, 245, 120, 160, ID_COMBO_PRIO);
         for (int i = 0; i < PRIO_COUNT; ++i)
             SendMessageW(hComboPrio, CB_ADDSTRING, 0, (LPARAM)PRIO_LIST[i].label);
         SendMessageW(hComboPrio, CB_SETCURSEL, 2, 0);
 
-        hChkEco = Make(L"BUTTON", L"Efficiency Mode", BS_AUTOCHECKBOX, 200, 262, 130, 22, ID_CHK_ECO);
-        Make(L"BUTTON", L"Force Set Now", 0, 10, 292, 120, 25, ID_BTN_SET);
-        Make(L"BUTTON", L"Save Rule & Apply", 0, 138, 292, 132, 25, ID_BTN_ADD_RULE);
-        Make(L"BUTTON", L"Refresh List", 0, 278, 292, 112, 25, ID_BTN_REFRESH);
+        hChkEco = Make(L"BUTTON", L"Efficiency Mode", BS_AUTOCHECKBOX, 198, 247, 122, 20, ID_CHK_ECO);
 
-        Make(L"STATIC", L"Saved Rules (full path or .exe):", 0, 405, 8, 240, 18, 0);
-        hListRules = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 405, 34, 310, 182, ID_LIST_RULES);
+        Make(L"BUTTON", L"Set Now", 0, 12, 276, 98, 26, ID_BTN_SET);
+        Make(L"BUTTON", L"Save Rule", 0, 117, 276, 98, 26, ID_BTN_ADD_RULE);
+        Make(L"BUTTON", L"Refresh", 0, 222, 276, 98, 26, ID_BTN_REFRESH);
 
-        Make(L"STATIC", L"Manual .exe / path:", 0, 405, 224, 110, 18, 0);
-        hEditManualExe = Make(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 515, 221, 200, 22, ID_EDIT_MANUAL_EXE);
+        // Right: Rules + Manual EXE + Export/Import
+        Make(L"STATIC", L"Rules (.exe only):", 0, 340, 12, 180, 18, 0);
+        hListRules = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 340, 38, 320, 168, ID_LIST_RULES);
 
-        Make(L"BUTTON", L"Add Manual Rule", 0, 405, 252, 145, 25, ID_BTN_ADD_MANUAL);
-        Make(L"BUTTON", L"Force Apply All Rules", 0, 560, 252, 155, 25, ID_BTN_APPLY_ALL);
-        Make(L"BUTTON", L"Delete Rule", 0, 405, 284, 310, 25, ID_BTN_DEL_RULE);
+        Make(L"STATIC", L"EXE Name:", 0, 340, 215, 65, 18, 0);
+        hEditManualExe = Make(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 408, 212, 152, 22, ID_EDIT_MANUAL_EXE);
+        Make(L"BUTTON", L"Add", 0, 568, 212, 92, 23, ID_BTN_ADD_MANUAL);
 
-        hStatus = Make(L"STATIC", L"Ready. Full-path + manual .exe matching.", 0, 10, 326, 705, 20, ID_STATUS);
+        Make(L"BUTTON", L"Apply All", 0, 340, 244, 102, 26, ID_BTN_APPLY_ALL);
+        Make(L"BUTTON", L"Delete", 0, 449, 244, 102, 26, ID_BTN_DEL_RULE);
+        Make(L"BUTTON", L"Export", 0, 340, 276, 155, 26, ID_BTN_EXPORT);
+        Make(L"BUTTON", L"Import", 0, 505, 276, 155, 26, ID_BTN_IMPORT);
+
+        hStatus = Make(L"STATIC", L"Ready.", 0, 12, 316, 648, 20, ID_STATUS);
 
         LoadRules();
         RefreshRulesUI();
@@ -391,7 +461,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case ID_TRAY_ENFORCE: {
             int n = EnforceRulesOnce();
-            SetStatus(L"Force applied rules to " + std::to_wstring(n) + L" process(es).");
+            SetStatus(L"Applied rules to " + std::to_wstring(n) + L" process(es).");
             break;
         }
 
@@ -402,68 +472,61 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case ID_BTN_REFRESH:
             RefreshProcesses();
-            SetStatus(L"Process list refreshed.");
+            SetStatus(L"Refreshed.");
             break;
 
         case ID_BTN_SET: {
             int sel = (int)SendMessageW(hListProc, LB_GETCURSEL, 0, 0);
-            int pIdx = GetSelectedPriorityIndex();
-            bool eco = IsEfficiencyChecked();
-            if (sel < 0 || sel >= (int)g_filteredProcs.size()) {
-                SetStatus(L"Select a process first.");
+            if (sel < 0 || sel >= (int)g_filteredExes.size()) {
+                SetStatus(L"Select an .exe first.");
                 break;
             }
-            const auto& proc = g_filteredProcs[sel];
-            if (ApplyProcessPolicy(proc.pid, PRIO_LIST[pIdx].value, eco)) {
-                std::wstring msg = L"Applied " + proc.fullPath + L" -> " + PRIO_LIST[pIdx].label;
-                if (eco) msg += L" + Efficiency";
-                SetStatus(msg);
-            } else {
-                SetStatus(L"Failed (try running as Administrator).");
-            }
+            int pIdx = GetSelectedPriorityIndex();
+            bool eco = IsEfficiencyChecked();
+            int n = ApplyPolicyToExeName(g_filteredExes[sel], PRIO_LIST[pIdx].value, eco);
+            SetStatus(L"Applied to " + std::to_wstring(n) + L" instance(s) of " + g_filteredExes[sel]);
             break;
         }
 
         case ID_BTN_ADD_RULE: {
             int sel = (int)SendMessageW(hListProc, LB_GETCURSEL, 0, 0);
-            int pIdx = GetSelectedPriorityIndex();
-            bool eco = IsEfficiencyChecked();
-            if (sel < 0 || sel >= (int)g_filteredProcs.size()) {
-                SetStatus(L"Select a process to save as a rule.");
+            if (sel < 0 || sel >= (int)g_filteredExes.size()) {
+                SetStatus(L"Select an .exe to save.");
                 break;
             }
-            const auto& proc = g_filteredProcs[sel];
-            std::wstring key = ToLower(proc.fullPath);
-            g_rules[key] = RuleEntry{ PRIO_LIST[pIdx].value, eco };
+            std::wstring exe = NormalizeExeName(g_filteredExes[sel]);
+            int pIdx = GetSelectedPriorityIndex();
+            bool eco = IsEfficiencyChecked();
+            g_rules[exe] = RuleEntry{ PRIO_LIST[pIdx].value, eco };
             SaveRules();
             RefreshRulesUI();
-            int n = EnforceRulesOnce();
-            SetStatus(L"Saved & forced on " + std::to_wstring(n) + L" matching process(es).");
+            int n = ApplyPolicyToExeName(exe, PRIO_LIST[pIdx].value, eco);
+            SetStatus(L"Saved " + exe + L" (applied to " + std::to_wstring(n) + L").");
             break;
         }
 
         case ID_BTN_ADD_MANUAL: {
-            wchar_t buf[MAX_PATH * 2]{};
-            GetWindowTextW(hEditManualExe, buf, (int)(sizeof(buf) / sizeof(buf[0])));
-            std::wstring key = ToLower(Trim(buf));
-            if (key.empty()) {
-                SetStatus(L"Enter an .exe name or full path first.");
+            wchar_t buf[MAX_PATH]{};
+            GetWindowTextW(hEditManualExe, buf, MAX_PATH);
+            std::wstring exe = NormalizeExeName(buf);
+            if (exe.empty()) {
+                SetStatus(L"Enter an .exe name.");
                 break;
             }
             int pIdx = GetSelectedPriorityIndex();
             bool eco = IsEfficiencyChecked();
-            g_rules[key] = RuleEntry{ PRIO_LIST[pIdx].value, eco };
+            g_rules[exe] = RuleEntry{ PRIO_LIST[pIdx].value, eco };
             SaveRules();
             RefreshRulesUI();
-            int n = EnforceRulesOnce();
+            int n = ApplyPolicyToExeName(exe, PRIO_LIST[pIdx].value, eco);
             SetWindowTextW(hEditManualExe, L"");
-            SetStatus(L"Manual rule saved & applied to " + std::to_wstring(n) + L" process(es).");
+            SetStatus(L"Added " + exe + L" (applied to " + std::to_wstring(n) + L").");
             break;
         }
 
         case ID_BTN_APPLY_ALL: {
             int n = EnforceRulesOnce();
-            SetStatus(L"Force applied all rules to " + std::to_wstring(n) + L" process(es).");
+            SetStatus(L"Applied all rules to " + std::to_wstring(n) + L" process(es).");
             break;
         }
 
@@ -478,6 +541,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetStatus(L"Rule deleted.");
             break;
         }
+
+        case ID_BTN_EXPORT:
+            ExportRulesDialog(hwnd);
+            break;
+
+        case ID_BTN_IMPORT:
+            ImportRulesDialog(hwnd);
+            break;
         }
         break;
 
@@ -513,7 +584,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     HWND hwnd = CreateWindowExW(
         0, L"MiniProcGov", L"Mini Process Governor",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 740, 390,
+        CW_USEDEFAULT, CW_USEDEFAULT, 684, 382,
         nullptr, nullptr, hInst, nullptr
     );
 
