@@ -10,7 +10,7 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Build MiniProcGov.exe
         shell: pwsh
@@ -18,7 +18,7 @@ jobs:
           g++ -Os -s -mwindows -municode MiniProcGov.cpp -lshell32 -o MiniProcGov.exe
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: MiniProcGov-win64
           path: MiniProcGov.exe
