@@ -1,4 +1,4 @@
-# MiniProcGov
+# ProcRule
 
 A lightweight C++ Win32 utility for Windows to manage process priority, Efficiency Mode, and CPU affinity using saved rules.
 
