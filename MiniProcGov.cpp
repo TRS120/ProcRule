@@ -110,6 +110,7 @@ HWND hListRules, hEditManualExe, hStatus;
 NOTIFYICONDATAW g_nid{};
 bool g_trayAdded = false;
 bool g_forceExit = false;
+bool g_startInTray = false;
 
 DWORD_PTR g_selectedAffinity = 0;
 std::vector<std::wstring> g_allExes;
@@ -260,12 +261,12 @@ bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
     if (enable) {
         std::wstring exePath = GetExePath().wstring();
         std::wstring cmd = L"schtasks.exe /Create /TN \"MiniProcGov\" /TR \"\\\"" + exePath +
-                           L"\\\"\" /SC ONLOGON /RL HIGHEST /F";
+                           L"\\\" --tray\" /SC ONLOGON /RL HIGHEST /F";
         if (!RunHiddenProcess(cmd, code) || code != 0) {
             errMsg = L"Failed to register Task Scheduler startup.";
             return false;
         }
-        errMsg = L"Task Scheduler startup enabled (OnLogon, Highest).";
+        errMsg = L"Task Scheduler startup enabled (Silent Tray, OnLogon, Highest).";
         return true;
     } else {
         if (!RunHiddenProcess(L"schtasks.exe /Delete /TN \"MiniProcGov\" /F", code) || code != 0) {
@@ -964,6 +965,24 @@ bool IsAutoTreeChecked() {
     return SendMessageW(hChkAutoTree, BM_GETCHECK, 0, 0) == BST_CHECKED;
 }
 
+bool HasTrayFlag(PWSTR cmdLine) {
+    if (!cmdLine || !*cmdLine) return false;
+    int argc = 0;
+    PWSTR* argv = CommandLineToArgvW(cmdLine, &argc);
+    if (!argv) return false;
+
+    bool found = false;
+    for (int i = 0; i < argc; ++i) {
+        std::wstring arg = ToLower(Trim(argv[i]));
+        if (arg == L"--tray" || arg == L"/tray" || arg == L"-tray" || arg == L"--silent") {
+            found = true;
+            break;
+        }
+    }
+    LocalFree(argv);
+    return found;
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -1010,7 +1029,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         hChkStartup = Make(L"BUTTON", L"Task Startup", BS_AUTOCHECKBOX, 558, 279, 105, 20, ID_CHK_STARTUP);
         SendMessageW(hChkStartup, BM_SETCHECK, IsStartupTaskRegistered() ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        hStatus = Make(L"STATIC", L"Ready. Admin + lock + affinity + task startup.", 0, 12, 332, 648, 20, ID_STATUS);
+        hStatus = Make(L"STATIC", L"Ready. Admin + lock + affinity + silent task startup.", 0, 12, 332, 648, 20, ID_STATUS);
 
         LoadRules();
         RefreshRulesUI();
@@ -1236,25 +1255,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return 0;
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nShow) {
+    g_startInTray = HasTrayFlag(cmdLine);
+
     if (!IsCurrentProcessAdmin()) {
-        MessageBoxW(
-            nullptr,
-            L"This program requires administrator privileges to run.\nPlease run the program as an administrator to ensure proper functionality.",
-            L"MiniProcGov",
-            MB_ICONERROR | MB_OK
-        );
+        if (!g_startInTray) {
+            MessageBoxW(
+                nullptr,
+                L"This program requires administrator privileges to run.\nPlease run the program as an administrator to ensure proper functionality.",
+                L"MiniProcGov",
+                MB_ICONERROR | MB_OK
+            );
+        }
         return 1;
     }
 
     LockGuard lock(GetLockPath());
     if (!lock.acquired) {
-        MessageBoxW(
-            nullptr,
-            L"Another instance of MiniProcGov is already running.",
-            L"MiniProcGov",
-            MB_ICONWARNING | MB_OK
-        );
+        if (!g_startInTray) {
+            MessageBoxW(
+                nullptr,
+                L"Another instance of MiniProcGov is already running.",
+                L"MiniProcGov",
+                MB_ICONWARNING | MB_OK
+            );
+        }
         return 1;
     }
 
@@ -1273,7 +1298,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         nullptr, nullptr, hInst, nullptr
     );
 
-    ShowWindow(hwnd, nShow);
+    if (g_startInTray) {
+        AddTrayIcon(hwnd);
+        ShowWindow(hwnd, SW_HIDE);
+    } else {
+        ShowWindow(hwnd, nShow);
+    }
+
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
