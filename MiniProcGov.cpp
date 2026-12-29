@@ -26,6 +26,8 @@ enum {
     ID_BTN_DEL_RULE,
     ID_BTN_APPLY_ALL,
     ID_LIST_RULES,
+    ID_EDIT_MANUAL_EXE,
+    ID_BTN_ADD_MANUAL,
     ID_STATUS,
     WM_TRAYICON = WM_APP + 1,
     ID_TRAY_OPEN = 201,
@@ -59,14 +61,14 @@ struct RuleEntry {
     bool efficiency = false;
 };
 
-HWND hEditSearch, hListProc, hComboPrio, hChkEco, hListRules, hStatus;
+HWND hEditSearch, hListProc, hComboPrio, hChkEco, hListRules, hEditManualExe, hStatus;
 NOTIFYICONDATAW g_nid{};
 bool g_trayAdded = false;
 bool g_forceExit = false;
 
 std::vector<ProcInfo> g_allProcs;
 std::vector<ProcInfo> g_filteredProcs;
-std::map<std::wstring, RuleEntry> g_rules; // key: lowercase full exe path
+std::map<std::wstring, RuleEntry> g_rules; // key: lowercase full exe path or manual exe name
 
 std::wstring ToLower(std::wstring s) {
     std::transform(s.begin(), s.end(), s.begin(), [](wchar_t ch) {
@@ -76,9 +78,9 @@ std::wstring ToLower(std::wstring s) {
 }
 
 std::wstring Trim(const std::wstring& s) {
-    size_t start = s.find_first_not_of(L" \t\r\n");
+    size_t start = s.find_first_not_of(L" \t\r\n\"");
     if (start == std::wstring::npos) return L"";
-    size_t end = s.find_last_not_of(L" \t\r\n");
+    size_t end = s.find_last_not_of(L" \t\r\n\"");
     return s.substr(start, end - start + 1);
 }
 
@@ -178,8 +180,7 @@ void LoadRules() {
         try {
             DWORD prio = static_cast<DWORD>(std::stoul(Trim(prioStr)));
             bool eco = (Trim(ecoStr) == L"1");
-            RuleEntry entry{ prio, eco };
-            g_rules[pathKey] = entry;
+            g_rules[pathKey] = RuleEntry{ prio, eco };
         } catch (...) {
             continue;
         }
@@ -246,8 +247,13 @@ int EnforceRulesOnce() {
 
     int applied = 0;
     for (const auto& p : g_allProcs) {
-        std::wstring key = ToLower(p.fullPath);
-        auto it = g_rules.find(key);
+        std::wstring fullKey = ToLower(p.fullPath);
+        std::wstring nameKey = ToLower(p.name);
+
+        auto it = g_rules.find(fullKey);
+        if (it == g_rules.end()) {
+            it = g_rules.find(nameKey);
+        }
         if (it != g_rules.end()) {
             if (ApplyProcessPolicy(p.pid, it->second.priority, it->second.efficiency)) {
                 ++applied;
@@ -333,13 +339,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Make(L"BUTTON", L"Save Rule & Apply", 0, 138, 292, 132, 25, ID_BTN_ADD_RULE);
         Make(L"BUTTON", L"Refresh List", 0, 278, 292, 112, 25, ID_BTN_REFRESH);
 
-        Make(L"STATIC", L"Saved Rules (full path):", 0, 405, 8, 220, 18, 0);
-        hListRules = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 405, 34, 310, 220, ID_LIST_RULES);
+        Make(L"STATIC", L"Saved Rules (full path or .exe):", 0, 405, 8, 240, 18, 0);
+        hListRules = Make(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 405, 34, 310, 188, ID_LIST_RULES);
+
+        hEditManualExe = Make(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 405, 228, 195, 24, ID_EDIT_MANUAL_EXE);
+        SendMessageW(hEditManualExe, EM_SETCUEBANNER, FALSE, (LPARAM)L"game.exe or full path");
+        Make(L"BUTTON", L"Add Manual Rule", 0, 606, 228, 109, 24, ID_BTN_ADD_MANUAL);
 
         Make(L"BUTTON", L"Force Apply All Rules", 0, 405, 262, 150, 25, ID_BTN_APPLY_ALL);
         Make(L"BUTTON", L"Delete Rule", 0, 565, 262, 150, 25, ID_BTN_DEL_RULE);
 
-        hStatus = Make(L"STATIC", L"Ready. Full-path matching, no background 3s loop.", 0, 10, 326, 705, 20, ID_STATUS);
+        hStatus = Make(L"STATIC", L"Ready. Full-path + manual .exe matching.", 0, 10, 326, 705, 20, ID_STATUS);
 
         LoadRules();
         RefreshRulesUI();
@@ -428,6 +438,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RefreshRulesUI();
             int n = EnforceRulesOnce();
             SetStatus(L"Saved & forced on " + std::to_wstring(n) + L" matching process(es).");
+            break;
+        }
+
+        case ID_BTN_ADD_MANUAL: {
+            wchar_t buf[MAX_PATH * 2]{};
+            GetWindowTextW(hEditManualExe, buf, (int)(sizeof(buf) / sizeof(buf[0])));
+            std::wstring key = ToLower(Trim(buf));
+            if (key.empty()) {
+                SetStatus(L"Enter an .exe name or full path first.");
+                break;
+            }
+            int pIdx = GetSelectedPriorityIndex();
+            bool eco = IsEfficiencyChecked();
+            g_rules[key] = RuleEntry{ PRIO_LIST[pIdx].value, eco };
+            SaveRules();
+            RefreshRulesUI();
+            int n = EnforceRulesOnce();
+            SetWindowTextW(hEditManualExe, L"");
+            SetStatus(L"Manual rule saved & applied to " + std::to_wstring(n) + L" process(es).");
             break;
         }
 
