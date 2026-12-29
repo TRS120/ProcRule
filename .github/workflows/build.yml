@@ -1,4 +1,4 @@
-name: Build MiniProcGov
+name: Build ProcRule
 
 on:
   workflow_dispatch:
@@ -12,13 +12,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Build MiniProcGov.exe
+      - name: Build ProcRule.exe
         shell: pwsh
         run: |
-          g++ -Os -s -static -mwindows -municode MiniProcGov.cpp -lshell32 -lcomdlg32 -o MiniProcGov.exe
+          g++ -Os -s -static -mwindows -municode ProcRule.cpp -lshell32 -lcomdlg32 -o ProcRule.exe
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v6
         with:
-          name: MiniProcGov-win64
-          path: MiniProcGov.exe
+          name: ProcRule-win64
+          path: ProcRule.exe
