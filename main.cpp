@@ -818,6 +818,7 @@ bool PromptAffinityDialog(HWND owner, DWORD_PTR& inOutMask) {
         wc.lpszClassName = L"ProcRuleAffinityDlg";
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        g_nid.hIcon = LoadIconW((HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), MAKEINTRESOURCEW(101));
         RegisterClassW(&wc);
         registered = true;
     }
@@ -938,6 +939,7 @@ bool PromptModifyRuleDialog(HWND owner, const std::wstring& exeName, RuleEntry& 
         wc.lpszClassName = L"ProcRuleModRuleDlg";
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        g_nid.hIcon = LoadIconW((HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), MAKEINTRESOURCEW(101));
         RegisterClassW(&wc);
         registered = true;
     }
@@ -1403,6 +1405,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nShow) {
     wc.lpszClassName = L"ProcRule";
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    g_nid.hIcon = LoadIconW((HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), MAKEINTRESOURCEW(101));
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(
