@@ -148,7 +148,7 @@ std::wstring NormalizeExeName(const std::wstring& input) {
 std::filesystem::path GetExePath() {
     wchar_t path[MAX_PATH]{};
     DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return std::filesystem::current_path() / L"MiniProcGov.exe";
+    if (len == 0 || len >= MAX_PATH) return std::filesystem::current_path() / L"ProcRule.exe";
     return std::filesystem::path(path);
 }
 
@@ -161,8 +161,8 @@ std::filesystem::path GetRulesPath() {
 }
 
 std::filesystem::path GetLockPath() {
-    return GetExeDir() / L"MiniProcGov.lock";
-}
+    return GetExeDir() / L"ProcRule.lock";
+
 
 void ImbueUtf8Safe(std::wios& stream) {
     try {
@@ -305,7 +305,7 @@ bool IsPidAlive(DWORD pid) {
 bool IsStartupTaskRegistered() {
     DWORD code = 1;
     std::string out;
-    if (!RunHiddenProcessCapture(L"schtasks.exe /Query /TN \"MiniProcGov\" /FO CSV /NH", code, &out)) {
+    if (!RunHiddenProcessCapture(L"schtasks.exe /Query /TN \"ProcRule\" /FO CSV /NH", code, &out)) {
         return false;
     }
     if (code != 0) return false;
@@ -314,14 +314,14 @@ bool IsStartupTaskRegistered() {
         return (char)std::tolower(c);
     });
     if (lower.find("disabled") != std::string::npos) return false;
-    return lower.find("miniprocgov") != std::string::npos;
+    return lower.find("procRule") != std::string::npos;
 }
 
 bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
     DWORD code = 1;
     if (enable) {
         std::wstring exePath = GetExePath().wstring();
-        std::wstring cmd = L"schtasks.exe /Create /TN \"MiniProcGov\" /TR \"\\\"" + exePath +
+        std::wstring cmd = L"schtasks.exe /Create /TN \"ProcRule\" /TR \"\\\"" + exePath +
                            L"\\\" --tray\" /SC ONLOGON /RL HIGHEST /F";
         if (!RunHiddenProcessCapture(cmd, code) || code != 0) {
             errMsg = L"Failed to register Task Scheduler startup.";
@@ -330,7 +330,7 @@ bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
         errMsg = L"Task Scheduler startup enabled (Silent Tray, OnLogon, Highest).";
         return true;
     } else {
-        if (!RunHiddenProcessCapture(L"schtasks.exe /Delete /TN \"MiniProcGov\" /F", code) || code != 0) {
+        if (!RunHiddenProcessCapture(L"schtasks.exe /Delete /TN \"ProcRule\" /F", code) || code != 0) {
             errMsg = L"Failed to remove Task Scheduler startup.";
             return false;
         }
@@ -782,7 +782,7 @@ bool PromptAffinityDialog(HWND owner, DWORD_PTR& inOutMask) {
         WNDCLASSW wc{};
         wc.lpfnWndProc = AffinityWndProc;
         wc.hInstance = hInst;
-        wc.lpszClassName = L"MiniProcGovAffinityDlg";
+        wc.lpszClassName = L"ProcRuleAffinityDlg";
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         RegisterClassW(&wc);
@@ -801,7 +801,7 @@ bool PromptAffinityDialog(HWND owner, DWORD_PTR& inOutMask) {
 
     EnableWindow(owner, FALSE);
     HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"MiniProcGovAffinityDlg", L"CPU Affinity",
+        WS_EX_DLGMODALFRAME, L"ProcRuleAffinityDlg", L"CPU Affinity",
         WS_CAPTION | WS_SYSMENU | WS_POPUP,
         CW_USEDEFAULT, CW_USEDEFAULT, width, height,
         owner, nullptr, hInst, &state
@@ -902,7 +902,7 @@ bool PromptModifyRuleDialog(HWND owner, const std::wstring& exeName, RuleEntry& 
         WNDCLASSW wc{};
         wc.lpfnWndProc = ModifyRuleWndProc;
         wc.hInstance = hInst;
-        wc.lpszClassName = L"MiniProcGovModRuleDlg";
+        wc.lpszClassName = L"ProcRuleModRuleDlg";
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         RegisterClassW(&wc);
@@ -915,7 +915,7 @@ bool PromptModifyRuleDialog(HWND owner, const std::wstring& exeName, RuleEntry& 
 
     EnableWindow(owner, FALSE);
     HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"MiniProcGovModRuleDlg", L"Modify Rule",
+        WS_EX_DLGMODALFRAME, L"ProcRuleModRuleDlg", L"Modify Rule",
         WS_CAPTION | WS_SYSMENU | WS_POPUP,
         CW_USEDEFAULT, CW_USEDEFAULT, 354, 194,
         owner, nullptr, hInst, &state
@@ -939,7 +939,7 @@ bool PromptModifyRuleDialog(HWND owner, const std::wstring& exeName, RuleEntry& 
 }
 
 void ExportRulesDialog(HWND hwnd) {
-    wchar_t fileBuf[MAX_PATH] = L"miniprocgov-rules.txt";
+    wchar_t fileBuf[MAX_PATH] = L"ProcRule-rules.txt";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -1344,7 +1344,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nShow) {
             MessageBoxW(
                 nullptr,
                 L"This program requires administrator privileges to run.\nPlease run the program as an administrator to ensure proper functionality.",
-                L"MiniProcGov",
+                L"ProcRule",
                 MB_ICONERROR | MB_OK
             );
         }
@@ -1356,8 +1356,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nShow) {
         if (!g_startInTray) {
             MessageBoxW(
                 nullptr,
-                L"Another instance of MiniProcGov is already running.",
-                L"MiniProcGov",
+                L"Another instance of ProcRule is already running.",
+                L"ProcRule",
                 MB_ICONWARNING | MB_OK
             );
         }
@@ -1367,13 +1367,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nShow) {
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
-    wc.lpszClassName = L"MiniProcGov";
+    wc.lpszClassName = L"ProcRule";
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(
-        0, L"MiniProcGov", L"Mini Process Governor",
+        0, L"ProcRule", L"Mini Process Governor",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 684, 398,
         nullptr, nullptr, hInst, nullptr
