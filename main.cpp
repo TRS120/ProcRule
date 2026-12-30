@@ -1,20 +1,19 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <shellapi.h>
+#including>
+#include <vector>
+#include <map>
+#include <set>e <shellapi.h>
 #include <commdlg.h>
 #include <tlhelp32.h>
 #include <psapi.h>
-#include <string>
-#include <vector>
-#include <map>
-#include <set>
+#include <str
 #include <deque>
 #include <fstream>
 #include <sstream>
 #include <algorithm>
 #include <cwctype>
 #include <filesystem>
-#include <locale>
 
 #ifdef _MSC_VER
 #pragma comment(linker, "/SUBSYSTEM:WINDOWS")
@@ -123,6 +122,40 @@ std::vector<std::wstring> g_filteredExes;
 std::vector<std::wstring> g_ruleKeys;
 std::map<std::wstring, RuleEntry> g_rules;
 
+std::string WideToUtf8(const std::wstring& ws) {
+    if (ws.empty()) return "";
+    int needed = WideCharToMultiByte(CP_UTF8, 0, ws.data(), (int)ws.size(), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return "";
+    std::string out(needed, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), (int)ws.size(), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (needed <= 0) return L"";
+    std::wstring out(needed, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), needed);
+    return out;
+}
+
+std::wstring XmlEscape(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t ch : s) {
+        switch (ch) {
+        case L'&':  out += L"&amp;"; break;
+        case L'<':  out += L"&lt;"; break;
+        case L'>':  out += L"&gt;"; break;
+        case L'"':  out += L"&quot;"; break;
+        case L'\'': out += L"&apos;"; break;
+        default:    out += ch; break;
+        }
+    }
+    return out;
+}
+
 std::wstring ToLower(std::wstring s) {
     std::transform(s.begin(), s.end(), s.begin(), [](wchar_t ch) {
         return (wchar_t)std::towlower(ch);
@@ -162,14 +195,6 @@ std::filesystem::path GetRulesPath() {
 
 std::filesystem::path GetLockPath() {
     return GetExeDir() / L"ProcRule.lock";
-}
-
-void ImbueUtf8Safe(std::wios& stream) {
-    try {
-        stream.imbue(std::locale(std::locale::classic(), new std::codecvt_utf8_utf16<wchar_t>));
-    } catch (...) {
-        // Fallback to default locale if codecvt is unavailable.
-    }
 }
 
 int GetLogicalCpuCount() {
@@ -328,34 +353,37 @@ bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
         return true;
     }
 
-    std::wstring exePath = GetExePath().wstring();
+    std::wstring exePathEscaped = XmlEscape(GetExePath().wstring());
     std::filesystem::path xmlPath = std::filesystem::temp_directory_path() / L"ProcRuleTask.xml";
 
-    std::wofstream xml(xmlPath, std::ios::binary | std::ios::trunc);
+    std::ofstream xml(xmlPath, std::ios::binary | std::ios::trunc);
     if (!xml.is_open()) {
         errMsg = L"Failed to create task XML.";
         return false;
     }
-    ImbueUtf8Safe(xml);
 
-    xml << L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n"
-        << L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
-        << L"  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n"
-        << L"  <Principals><Principal id=\"Author\"><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\n"
-        << L"  <Settings>\n"
-        << L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
-        << L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
-        << L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
-        << L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
-        << L"    <Enabled>true</Enabled>\n"
-        << L"  </Settings>\n"
-        << L"  <Actions Context=\"Author\">\n"
-        << L"    <Exec>\n"
-        << L"      <Command>" << exePath << L"</Command>\n"
-        << L"      <Arguments>--tray</Arguments>\n"
-        << L"    </Exec>\n"
-        << L"  </Actions>\n"
-        << L"</Task>\n";
+    std::wstring xmlContent =
+        L"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
+        L"  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n"
+        L"  <Principals><Principal id=\"Author\"><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\n"
+        L"  <Settings>\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        L"    <Enabled>true</Enabled>\n"
+        L"  </Settings>\n"
+        L"  <Actions Context=\"Author\">\n"
+        L"    <Exec>\n"
+        L"      <Command>" + exePathEscaped + L"</Command>\n"
+        L"      <Arguments>--tray</Arguments>\n"
+        L"    </Exec>\n"
+        L"  </Actions>\n"
+        L"</Task>\n";
+
+    std::string utf8Xml = WideToUtf8(xmlContent);
+    xml.write(utf8Xml.data(), (std::streamsize)utf8Xml.size());
     xml.close();
 
     std::wstring cmd = L"schtasks.exe /Create /TN \"ProcRule\" /XML \"" + xmlPath.wstring() + L"\" /F";
@@ -486,29 +514,29 @@ void ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency, DWORD_PTR affini
 }
 
 bool SaveRulesToFile(const std::filesystem::path& filePath) {
-    std::wofstream f(filePath, std::ios::trunc);
+    std::ofstream f(filePath, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) return false;
-    ImbueUtf8Safe(f);
     for (const auto& kv : g_rules) {
-        f << kv.first << L"="
-          << kv.second.priority << L"|"
-          << (kv.second.efficiency ? 1 : 0) << L"|"
-          << MaskToHex(kv.second.affinity) << L"\n";
+        std::wstring line = kv.first + L"=" +
+                            std::to_wstring(kv.second.priority) + L"|" +
+                            (kv.second.efficiency ? L"1" : L"0") + L"|" +
+                            MaskToHex(kv.second.affinity) + L"\n";
+        std::string utf8Line = WideToUtf8(line);
+        f.write(utf8Line.data(), (std::streamsize)utf8Line.size());
     }
     return true;
 }
 
 int LoadRulesFromFile(const std::filesystem::path& filePath, bool merge) {
-    std::wifstream f(filePath);
+    std::ifstream f(filePath, std::ios::binary);
     if (!f.is_open()) return -1;
-    ImbueUtf8Safe(f);
 
     if (!merge) g_rules.clear();
 
     int count = 0;
-    std::wstring line;
-    while (std::getline(f, line)) {
-        line = Trim(line);
+    std::string rawLine;
+    while (std::getline(f, rawLine)) {
+        std::wstring line = Trim(Utf8ToWide(rawLine));
         if (line.empty()) continue;
 
         size_t eq = line.rfind(L'=');
