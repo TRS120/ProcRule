@@ -16,7 +16,7 @@ jobs:
         shell: pwsh
         run: |
           windres resource.rc -o resource.o
-          g++ -Os -s -static -mwindows -municode main.cpp resource.o -lshell32 -lcomdlg32 -o ProcRule.exe
+          g++ -Os -s -static -mwindows -municode main.cpp resource.o -lshell32 -lcomdlg32 -ladvapi32 -o ProcRule.exe
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v6
