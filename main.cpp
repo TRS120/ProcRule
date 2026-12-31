@@ -356,34 +356,58 @@ bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
     std::wstring exePathEscaped = XmlEscape(GetExePath().wstring());
     std::filesystem::path xmlPath = std::filesystem::temp_directory_path() / L"ProcRuleTask.xml";
 
+    std::wstring xmlContent =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+        L"  <RegistrationInfo>\r\n"
+        L"    <URI>\\ProcRule</URI>\r\n"
+        L"  </RegistrationInfo>\r\n"
+        L"  <Triggers>\r\n"
+        L"    <LogonTrigger>\r\n"
+        L"      <Enabled>true</Enabled>\r\n"
+        L"    </LogonTrigger>\r\n"
+        L"  </Triggers>\r\n"
+        L"  <Principals>\r\n"
+        L"    <Principal id=\"Author\">\r\n"
+        L"      <GroupId>S-1-5-32-544</GroupId>\r\n"
+        L"      <RunLevel>HighestAvailable</RunLevel>\r\n"
+        L"    </Principal>\r\n"
+        L"  </Principals>\r\n"
+        L"  <Settings>\r\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+        L"    <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>\r\n"
+        L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n"
+        L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n"
+        L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n"
+        L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n"
+        L"    <Enabled>true</Enabled>\r\n"
+        L"    <Hidden>false</Hidden>\r\n"
+        L"    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n"
+        L"    <DisallowStartOnRemoteAppSession>false</DisallowStartOnRemoteAppSession>\r\n"
+        L"    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>\r\n"
+        L"    <WakeToRun>false</WakeToRun>\r\n"
+        L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
+        L"    <Priority>7</Priority>\r\n"
+        L"  </Settings>\r\n"
+        L"  <Actions Context=\"Author\">\r\n"
+        L"    <Exec>\r\n"
+        L"      <Command>" + exePathEscaped + L"</Command>\r\n"
+        L"      <Arguments>--tray</Arguments>\r\n"
+        L"    </Exec>\r\n"
+        L"  </Actions>\r\n"
+        L"</Task>\r\n";
+
     std::ofstream xml(xmlPath, std::ios::binary | std::ios::trunc);
     if (!xml.is_open()) {
         errMsg = L"Failed to create task XML.";
         return false;
     }
 
-    std::wstring xmlContent =
-        L"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
-        L"  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n"
-        L"  <Principals><Principal id=\"Author\"><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\n"
-        L"  <Settings>\n"
-        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
-        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
-        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
-        L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
-        L"    <Enabled>true</Enabled>\n"
-        L"  </Settings>\n"
-        L"  <Actions Context=\"Author\">\n"
-        L"    <Exec>\n"
-        L"      <Command>" + exePathEscaped + L"</Command>\n"
-        L"      <Arguments>--tray</Arguments>\n"
-        L"    </Exec>\n"
-        L"  </Actions>\n"
-        L"</Task>\n";
-
-    std::string utf8Xml = WideToUtf8(xmlContent);
-    xml.write(utf8Xml.data(), (std::streamsize)utf8Xml.size());
+    const unsigned char bom[2] = { 0xFF, 0xFE };
+    xml.write(reinterpret_cast<const char*>(bom), 2);
+    xml.write(reinterpret_cast<const char*>(xmlContent.data()),
+              static_cast<std::streamsize>(xmlContent.size() * sizeof(wchar_t)));
     xml.close();
 
     std::wstring cmd = L"schtasks.exe /Create /TN \"ProcRule\" /XML \"" + xmlPath.wstring() + L"\" /F";
