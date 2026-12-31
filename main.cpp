@@ -1,13 +1,13 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#including>
-#include <vector>
-#include <map>
-#include <set>e <shellapi.h>
+#include <shellapi.h>
 #include <commdlg.h>
 #include <tlhelp32.h>
 #include <psapi.h>
-#include <str
+#include <string>
+#include <vector>
+#include <map>
+#include <set>
 #include <deque>
 #include <fstream>
 #include <sstream>
