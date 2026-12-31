@@ -1,21 +1,16 @@
 name: Build ProcRule
-
 on:
   workflow_dispatch:
-
 jobs:
   build:
     runs-on: windows-latest
-
     steps:
       - uses: actions/checkout@v7
-
       - name: Build ProcRule.exe
         shell: pwsh
         run: |
           windres resource.rc -o resource.o
           g++ -Os -s -static -mwindows -municode main.cpp resource.o -lshell32 -lcomdlg32 -ladvapi32 -o ProcRule.exe
-
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
         with:
