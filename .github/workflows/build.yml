@@ -8,7 +8,7 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Build ProcRule.exe
         shell: pwsh
@@ -17,7 +17,7 @@ jobs:
           g++ -Os -s -static -mwindows -municode main.cpp resource.o -lshell32 -lcomdlg32 -ladvapi32 -o ProcRule.exe
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ProcRule-win64
           path: ProcRule.exe
