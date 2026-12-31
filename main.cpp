@@ -486,8 +486,8 @@ void ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency, DWORD_PTR affini
     }
 
     if (efficiency) {
-        if (!SetEfficiencyMode(hProc, true)) failed = true;
-        else changed = true;
+        if (SetEfficiencyMode(hProc, true)) changed = true;
+        else failed = true;
     } else {
         SetEfficiencyMode(hProc, false);
     }
@@ -508,7 +508,7 @@ void ApplyProcessPolicy(DWORD pid, DWORD prio, bool efficiency, DWORD_PTR affini
 
     CloseHandle(hProc);
 
-    if (changed) ++stats.applied;
+    if (changed && !failed) ++stats.applied;
     else if (failed) ++stats.denied;
     else ++stats.unchanged;
 }
