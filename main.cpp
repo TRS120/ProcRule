@@ -420,7 +420,7 @@ bool SetStartupTaskEnabled(bool enable, std::wstring& errMsg) {
         errMsg = L"Failed to register Task Scheduler startup.";
         return false;
     }
-    errMsg = L"Task Scheduler startup enabled (no time limit, battery-safe).";
+    errMsg = L"Task Scheduler startup enabled.";
     return true;
 }
 
